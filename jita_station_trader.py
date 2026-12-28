@@ -75,6 +75,26 @@ DEFAULT_DISABLED_CATEGORIES = {
     "apparel",
     "ancient relics",
 }
+CANDIDATE_COLUMNS = (
+    "item", "strategy", "score", "roi", "profit",
+    "buy", "buy_orders", "buy_vol",
+    "sell", "sell_orders", "sell_vol",
+    "quality",
+)
+CANDIDATE_HEADINGS = {
+    "item": ("Item", 245),
+    "strategy": ("Recommendation", 110),
+    "score": ("Net Spread Score", 115),
+    "roi": ("Net ROI", 100),
+    "profit": ("ISK / unit", 130),
+    "buy": ("Best buy", 125),
+    "buy_orders": ("Buy orders", 85),
+    "buy_vol": ("Buy vol", 90),
+    "sell": ("Best sell", 125),
+    "sell_orders": ("Sell orders", 85),
+    "sell_vol": ("Sell vol", 90),
+    "quality": ("Market quality", 125),
+}
 
 
 class ESIError(RuntimeError):
@@ -592,13 +612,29 @@ class Opportunity:
     net_roi_pct: float | None
     estimated_profit_per_unit: float | None
     meets_target: bool
+    strategy_score: float = 0.0
+    gross_spread_pct: float | None = None
+    tradeable_volume: int = 0
+    volume_balance_pct: float = 0.0
+    order_depth: int = 0
+    recommendation: str = "No trade"
+    market_quality: str = "Insufficient data"
+
+
+# Public name for the dedicated strategy implementation.
+NetSpreadOpportunity = Opportunity
+
+
+def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
+    return max(low, min(high, value))
 
 
 def evaluate_net_spread(
     snapshot: MarketSnapshot,
     settings: dict[str, float],
+    competition: str = "Low",
 ) -> Opportunity:
-    """Estimate returns from joining the best buy and sell order prices."""
+    """Score a net-spread flip using margin, liquidity, balance, and competition."""
     if snapshot.buy_price is None or snapshot.sell_price is None or snapshot.buy_price <= 0:
         return Opportunity(None, None, False)
     broker = settings["broker_pct"] / 100.0
@@ -607,6 +643,7 @@ def evaluate_net_spread(
     net_sell = snapshot.sell_price * (1 - broker - sales_tax)
     profit = net_sell - all_in_buy
     roi = profit / all_in_buy * 100
+    gross_spread = (snapshot.sell_price - snapshot.buy_price) / snapshot.buy_price * 100
 
     meets_target = (
         roi >= settings["target_pct"]
@@ -614,7 +651,78 @@ def evaluate_net_spread(
         and snapshot.buy_volume >= settings["min_volume"]
         and snapshot.sell_volume >= settings["min_volume"]
     )
-    return Opportunity(roi, profit, meets_target)
+
+    tradeable_volume = min(snapshot.buy_volume, snapshot.sell_volume)
+    volume_max = max(snapshot.buy_volume, snapshot.sell_volume)
+    volume_balance = (
+        100.0 * tradeable_volume / volume_max
+        if volume_max > 0
+        else 0.0
+    )
+    buy_order_depth = snapshot.buy_order_count
+    sell_order_depth = snapshot.sell_order_count
+    order_max = max(buy_order_depth, sell_order_depth)
+    order_balance = (
+        100.0 * min(buy_order_depth, sell_order_depth) / order_max
+        if order_max > 0
+        else 0.0
+    )
+
+    roi_score = _clamp(roi / 20.0 * 100.0)
+    profit_score = _clamp(profit / 5000.0 * 100.0)
+    depth_score = _clamp(tradeable_volume / 1000.0 * 100.0)
+    order_score = _clamp((buy_order_depth + sell_order_depth) / 20.0 * 100.0)
+    balance_score = (volume_balance * 0.7) + (order_balance * 0.3)
+
+    competition_penalty = 0.0
+    if competition.startswith("High"):
+        competition_penalty = 45.0
+    elif competition.startswith("Active"):
+        competition_penalty = 30.0
+    elif competition.startswith("Watch"):
+        competition_penalty = 15.0
+
+    strategy_score = _clamp(
+        roi_score * 0.25
+        + profit_score * 0.20
+        + depth_score * 0.25
+        + balance_score * 0.20
+        + order_score * 0.10
+        - competition_penalty
+    )
+
+    if meets_target and strategy_score >= 65:
+        recommendation = "Strong"
+    elif meets_target and strategy_score >= 45:
+        recommendation = "Consider"
+    elif meets_target:
+        recommendation = "Speculative"
+    else:
+        recommendation = "Below target"
+
+    if snapshot.buy_volume == 0 or snapshot.sell_volume == 0:
+        market_quality = "No two-sided depth"
+    elif volume_balance < 50.0:
+        market_quality = "One-sided volume"
+    elif tradeable_volume >= 500 and volume_balance >= 75.0:
+        market_quality = "Balanced and liquid"
+    elif tradeable_volume >= 100:
+        market_quality = "Balanced"
+    else:
+        market_quality = "Thin"
+
+    return Opportunity(
+        roi,
+        profit,
+        meets_target,
+        strategy_score,
+        gross_spread,
+        tradeable_volume,
+        volume_balance,
+        buy_order_depth + sell_order_depth,
+        recommendation,
+        market_quality,
+    )
 
 
 def _decode_json(raw: bytes) -> Any:
@@ -736,8 +844,8 @@ class JitaTraderApp:
         title.setStyleSheet("font-size: 16px; font-weight: 400;")
         outer.addWidget(title)
         subtitle = QLabel(
-            "Fetches The Forge's paginated regional order feed in bulk, then filters orders to Jita 4-4 "
-            "and optionally to stations in adjacent systems."
+            "Net Spread Strategy: find fast-moving Jita items with enough buy and sell depth "
+            "to buy into the market and flip for net margin."
         )
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet(f"color: {self._palette['muted']};")
@@ -771,22 +879,8 @@ class JitaTraderApp:
         outer.addLayout(controls)
         self.progress_label = QLabel("Starting automatically…")
 
-        columns = (
-            "item", "buy", "buy_orders", "buy_vol",
-            "sell", "sell_orders", "sell_vol",
-            "roi", "profit",
-        )
-        headings = {
-            "item": ("Item", 245),
-            "buy": ("Best buy", 125),
-            "buy_orders": ("Buy orders", 85),
-            "buy_vol": ("Buy vol", 90),
-            "sell": ("Best sell", 125),
-            "sell_orders": ("Sell orders", 85),
-            "sell_vol": ("Sell vol", 90),
-            "roi": ("Net ROI", 100),
-            "profit": ("ISK / unit", 130),
-        }
+        columns = CANDIDATE_COLUMNS
+        headings = CANDIDATE_HEADINGS
         self.table = QTableWidget(market_tab)
         self.table.setColumnCount(len(columns))
         self.table.setHorizontalHeaderLabels([headings.get(column, (column,))[0] for column in columns])
@@ -903,11 +997,7 @@ class JitaTraderApp:
             self._sort_column = column
             self._sort_reverse = False
 
-        column_index = (
-            "item", "buy", "buy_orders", "buy_vol",
-            "sell", "sell_orders", "sell_vol",
-            "roi", "profit",
-        ).index(column)
+        column_index = CANDIDATE_COLUMNS.index(column)
 
         def sort_key(row: tuple[str, ...]) -> tuple[bool, float | str]:
             value = row[column_index]
@@ -958,8 +1048,6 @@ class JitaTraderApp:
             first = self.table.item(row, 0)
             if first is not None:
                 first.setData(Qt.UserRole, type_id)
-                if competition and not competition.startswith("Low"):
-                    first.setText(f"VOLATILE · {first.text()}")
                 first.setToolTip(
                     self._outbid_activity_label(
                         competition or "Low"
@@ -1034,7 +1122,10 @@ class JitaTraderApp:
         header = QLabel("Scanning settings")
         header.setStyleSheet("font-size: 16px; font-weight: 400;")
         popup_layout.addWidget(header)
-        popup_hint = QLabel("Tune opportunity criteria and scan timing.")
+        popup_hint = QLabel(
+            "Tune Net Spread Strategy thresholds: net margin, ISK / unit, "
+            "two-sided volume, and scan timing."
+        )
         popup_hint.setStyleSheet(f"color: {self._palette['muted']};")
         popup_layout.addWidget(popup_hint)
         body = QWidget()
@@ -1265,9 +1356,18 @@ class JitaTraderApp:
                 if snapshots is not None and not self.stop_event.is_set():
                     self.events.put(("evaluation_progress", (len(snapshots),)))
                     for type_id, snapshot in snapshots.items():
-                        opportunity = evaluate_net_spread(snapshot, settings)
+                        competition = self._outbid_status(type_id, snapshot)
+                        opportunity = evaluate_net_spread(
+                            snapshot,
+                            settings,
+                            competition,
+                        )
                         if opportunity.meets_target:
                             candidates.append((type_id, snapshot, opportunity))
+                    candidates.sort(
+                        key=lambda candidate: candidate[2].strategy_score,
+                        reverse=True,
+                    )
 
                     try:
                         names = self.client.resolve_type_names(
@@ -1357,20 +1457,27 @@ class JitaTraderApp:
                         self._candidate_competition[str(type_id)] = competition
                         values = (
                             names.get(type_id, f"Type {type_id}"),
-                            f"{snapshot.buy_price:,.2f}" if snapshot.buy_price is not None else "—",
-                            f"{snapshot.buy_order_count:,}",
-                            f"{snapshot.buy_volume:,}",
-                            f"{snapshot.sell_price:,.2f}" if snapshot.sell_price is not None else "—",
-                            f"{snapshot.sell_order_count:,}",
-                            f"{snapshot.sell_volume:,}",
+                            opportunity.recommendation,
+                            f"{opportunity.strategy_score:.0f}",
                             f"{opportunity.net_roi_pct:.2f}%" if opportunity.net_roi_pct is not None else "—",
                             (
                                 f"{opportunity.estimated_profit_per_unit:,.2f}"
                                 if opportunity.estimated_profit_per_unit is not None
                                 else "—"
                             ),
+                            f"{snapshot.buy_price:,.2f}" if snapshot.buy_price is not None else "—",
+                            f"{snapshot.buy_order_count:,}",
+                            f"{snapshot.buy_volume:,}",
+                            f"{snapshot.sell_price:,.2f}" if snapshot.sell_price is not None else "—",
+                            f"{snapshot.sell_order_count:,}",
+                            f"{snapshot.sell_volume:,}",
+                            opportunity.market_quality,
                         )
                         self._candidate_rows.append(values + (str(type_id),))
+                    self._candidate_rows.sort(
+                        key=lambda row: float(row[2]) if row[2] != "—" else -1,
+                        reverse=True,
+                    )
                     self._apply_categories(categories)
                     self._refresh_candidate_table()
                     self._start_icon_loading(self._candidate_type_ids)

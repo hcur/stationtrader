@@ -9,6 +9,19 @@ import positions
 import theme
 
 
+class CandidateTableTest(unittest.TestCase):
+    def test_table_has_no_competition_column(self):
+        self.assertNotIn("competition", app.CANDIDATE_COLUMNS)
+        self.assertNotIn("Competition", [
+            heading
+            for heading, _width in app.CANDIDATE_HEADINGS.values()
+        ])
+        self.assertEqual(
+            len(app.CANDIDATE_COLUMNS),
+            len(app.CANDIDATE_HEADINGS),
+        )
+
+
 class ThemeTest(unittest.TestCase):
     def test_theme_uses_true_black_and_shared_palette(self):
         self.assertEqual(theme.PALETTE["base"], "#000000")
@@ -102,7 +115,165 @@ class CompetitionStatusTest(unittest.TestCase):
         self.assertEqual(trader._outbid_status(35, expired), "Watch (1/30m)")
 
 
+class NetSpreadStrategyTest(unittest.TestCase):
+    def settings(self):
+        return {
+            "target_pct": 5.0,
+            "broker_pct": 0.0,
+            "sales_tax_pct": 0.0,
+            "min_profit": 5.0,
+            "min_volume": 100,
+        }
+
+    def test_balanced_liquid_margin_is_a_strong_net_spread(self):
+        snapshot = app.MarketSnapshot(
+            type_id=34,
+            buy_price=100.0,
+            buy_volume=1000,
+            sell_price=115.0,
+            sell_volume=900,
+            buy_order_count=12,
+            sell_order_count=10,
+            observed_at=1000.0,
+        )
+        result = app.evaluate_net_spread(snapshot, self.settings())
+        self.assertTrue(result.meets_target)
+        self.assertAlmostEqual(result.net_roi_pct, 15.0)
+        self.assertAlmostEqual(result.estimated_profit_per_unit, 15.0)
+        self.assertEqual(result.tradeable_volume, 900)
+        self.assertGreater(result.volume_balance_pct, 85.0)
+        self.assertGreaterEqual(result.strategy_score, 65.0)
+        self.assertEqual(result.recommendation, "Strong")
+
+    def test_one_sided_volume_scores_below_balanced_liquid_market(self):
+        balanced = app.MarketSnapshot(
+            type_id=34,
+            buy_price=100.0,
+            buy_volume=1000,
+            sell_price=110.0,
+            sell_volume=1000,
+            buy_order_count=10,
+            sell_order_count=10,
+            observed_at=1000.0,
+        )
+        one_sided = app.MarketSnapshot(
+            type_id=35,
+            buy_price=100.0,
+            buy_volume=100,
+            sell_price=110.0,
+            sell_volume=1000,
+            buy_order_count=10,
+            sell_order_count=10,
+            observed_at=1000.0,
+        )
+        balanced_result = app.evaluate_net_spread(balanced, self.settings())
+        one_sided_result = app.evaluate_net_spread(one_sided, self.settings())
+        self.assertGreater(
+            balanced_result.strategy_score,
+            one_sided_result.strategy_score,
+        )
+        self.assertLess(one_sided_result.volume_balance_pct, 50.0)
+
+    def test_active_outbid_competition_reduces_strategy_score(self):
+        snapshot = app.MarketSnapshot(
+            type_id=34,
+            buy_price=100.0,
+            buy_volume=1000,
+            sell_price=115.0,
+            sell_volume=900,
+            buy_order_count=12,
+            sell_order_count=10,
+            observed_at=1000.0,
+        )
+        low = app.evaluate_net_spread(snapshot, self.settings(), "Low")
+        active = app.evaluate_net_spread(snapshot, self.settings(), "Active (2/30m)")
+        self.assertGreater(low.strategy_score, active.strategy_score)
+
+
 class PositionsHelpersTest(unittest.TestCase):
+    def test_net_worth_includes_wallet_escrow_and_assets_once(self):
+        self.assertEqual(
+            positions.calculate_net_worth(
+                100_000_000.0,
+                25_000_000.0,
+                75_000_000.0,
+            ),
+            200_000_000.0,
+        )
+
+    def test_axis_isk_keeps_nearby_million_values_distinct(self):
+        first = positions._axis_isk(501_000_000.0, 501_000_000.0)
+        last = positions._axis_isk(500_500_000.0, 501_000_000.0)
+        self.assertNotEqual(first, last)
+
+    def test_billion_net_worth_axis_always_uses_billions(self):
+        label = positions._axis_isk(1_099_000_000.0, 1_100_000_000.0)
+        self.assertIn("B", label)
+        self.assertNotIn("M", label)
+
+    def test_nice_billion_axis_uses_dynamic_ten_million_minimum_step(self):
+        axis_min, axis_max, step, ticks = positions._nice_axis(
+            [1_099_000_000.0, 1_100_000_000.0, 1_101_000_000.0]
+        )
+        self.assertGreaterEqual(step, 10_000_000.0)
+        self.assertEqual(len(set(ticks)), len(ticks))
+        self.assertLess(axis_min, 1_099_000_000.0)
+        self.assertGreater(axis_max, 1_101_000_000.0)
+
+    def test_filled_buy_volume_tracks_partial_and_completed_orders(self):
+        before = {
+            10: positions.MarketPosition(
+                order_id=10,
+                type_id=34,
+                name="Tritanium",
+                is_buy_order=True,
+                price=5.0,
+                remaining_volume=70,
+                volume_entered=100,
+                escrow=350.0,
+                location_id=60003760,
+                issued="",
+                state="active",
+                best_price=5.0,
+                alert="",
+            ),
+            11: positions.MarketPosition(
+                order_id=11,
+                type_id=35,
+                name="Pyerite",
+                is_buy_order=True,
+                price=6.0,
+                remaining_volume=20,
+                volume_entered=20,
+                escrow=120.0,
+                location_id=60003760,
+                issued="",
+                state="active",
+                best_price=6.0,
+                alert="",
+            ),
+        }
+        after = {
+            10: positions.MarketPosition(
+                order_id=10,
+                type_id=34,
+                name="Tritanium",
+                is_buy_order=True,
+                price=5.0,
+                remaining_volume=50,
+                volume_entered=100,
+                escrow=250.0,
+                location_id=60003760,
+                issued="",
+                state="active",
+                best_price=5.0,
+                alert="",
+            )
+        }
+        filled = positions.filled_buy_volume(before, after)
+        self.assertEqual(filled[34], 20)
+        self.assertEqual(filled[35], 20)
+
     def test_verify_url_uses_eve_v2_sso_endpoint(self):
         self.assertEqual(
             positions.SSO_VERIFY_URL,
