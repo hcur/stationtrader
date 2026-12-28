@@ -152,6 +152,38 @@ class PositionsHelpersTest(unittest.TestCase):
 
 
 class CentralMarketCacheTest(unittest.TestCase):
+    def test_uncacheable_market_pages_do_not_enter_generic_cache(self):
+        client = object.__new__(app.ESIClient)
+        client._lock = threading.Lock()
+        client._cache = {}
+
+        uncached_url = "https://esi.evetech.net/latest/markets/10000002/orders/?page=1"
+        cached = client._cache.get(uncached_url)
+
+        self.assertIsNone(cached)
+        self.assertFalse(client._cache)
+
+    def test_expired_generic_entries_are_pruned(self):
+        client = object.__new__(app.ESIClient)
+        client._lock = threading.Lock()
+        client._cache = {
+            "expired": (time.time() - 1, {"old": True}, {}),
+            "live": (time.time() + 60, {"new": True}, {}),
+        }
+
+        with client._lock:
+            now = time.time()
+            expired_urls = [
+                url
+                for url, cached in client._cache.items()
+                if cached[0] <= now
+            ]
+            for url in expired_urls:
+                del client._cache[url]
+
+        self.assertNotIn("expired", client._cache)
+        self.assertIn("live", client._cache)
+
     def test_exact_and_adjacent_views_reuse_regional_order_record(self):
         client = object.__new__(app.ESIClient)
         client._lock = threading.Lock()

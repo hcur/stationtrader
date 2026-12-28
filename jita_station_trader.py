@@ -120,10 +120,31 @@ class ESIClient:
         with self._lock:
             return dict(self._metrics)
 
-    def _get_json(self, url: str) -> tuple[Any, dict[str, str]]:
+    def _get_json(
+        self,
+        url: str,
+        *,
+        cacheable: bool = True,
+    ) -> tuple[Any, dict[str, str]]:
         with self._lock:
-            cached = self._cache.get(url)
-            if cached and cached[0] > time.time():
+            if cacheable:
+                now = time.time()
+                expired_urls = [
+                    cached_url
+                    for cached_url, cached in self._cache.items()
+                    if cached[0] <= now
+                ]
+                for cached_url in expired_urls:
+                    del self._cache[cached_url]
+                if len(self._cache) > 2048:
+                    oldest_urls = sorted(
+                        self._cache,
+                        key=lambda cached_url: self._cache[cached_url][0],
+                    )[: len(self._cache) - 2048]
+                    for cached_url in oldest_urls:
+                        del self._cache[cached_url]
+            cached = self._cache.get(url) if cacheable else None
+            if cacheable and cached and cached[0] > time.time():
                 return cached[1], cached[2]
 
         for attempt in range(3):
@@ -147,12 +168,13 @@ class ESIClient:
                     self._metrics["http_requests"] += 1
                     self._metrics["network_bytes"] += len(encoded)
                 payload = _decode_json(raw)
-                with self._lock:
-                    self._cache[url] = (
-                        time.time() + _max_age(headers),
-                        payload,
-                        headers,
-                    )
+                if cacheable:
+                    with self._lock:
+                        self._cache[url] = (
+                            time.time() + _max_age(headers),
+                            payload,
+                            headers,
+                        )
                 remain = _int_header(headers.get("x-esi-error-limit-remain"))
                 reset = _int_header(headers.get("x-esi-error-limit-reset"))
                 if remain == 0 and reset:
@@ -313,6 +335,7 @@ class ESIClient:
             if category is not None:
                 self._category_cache[type_id] = category
                 categories[type_id] = category
+                self._type_group_cache.pop(type_id, None)
 
         self._save_category_cache()
         return categories
@@ -337,6 +360,8 @@ class ESIClient:
                 int(category_id): str(name)
                 for category_id, name in data.get("category_names", {}).items()
             }
+            for type_id in self._category_cache:
+                self._type_group_cache.pop(type_id, None)
         except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError, ValueError):
             pass
 
@@ -388,7 +413,7 @@ class ESIClient:
             + urllib.parse.urlencode({"datasource": "tranquility", "order_type": "all"})
         )
         first_url = base + "&page=1"
-        first, headers = self._get_json(first_url)
+        first, headers = self._get_json(first_url, cacheable=False)
         if not isinstance(first, list):
             raise ESIError("Unexpected bulk market-orders response")
 
@@ -409,7 +434,11 @@ class ESIClient:
                 futures = {}
                 for page in range(2, pages + 1):
                     page_url = base + f"&page={page}"
-                    future = executor.submit(self._get_json, page_url)
+                    future = executor.submit(
+                        self._get_json,
+                        page_url,
+                        cacheable=False,
+                    )
                     futures[future] = (page, page_url)
 
                 completed_pages = 1
@@ -676,7 +705,7 @@ class JitaTraderApp:
 
     def _build_ui(self) -> None:
         self.market_update_label = QLabel("Market data · Waiting for the first sweep")
-        self.market_diagnostics_label = QLabel("Sweep diagnostics · Not available yet")
+        self.market_diagnostics_label = QLabel("Not available yet")
         central = QWidget()
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(8, 8, 8, 8)
@@ -1158,9 +1187,7 @@ class JitaTraderApp:
         settings: dict[str, float],
         pause: int,
     ) -> None:
-        cycle = 0
         while not self.stop_event.is_set():
-            cycle += 1
             started = time.time()
             self.client.take_metrics()
             errors = 0
@@ -1174,7 +1201,6 @@ class JitaTraderApp:
                     self.stop_event,
                     lambda page, total: self.events.put(
                         ("market_progress", (
-                            cycle,
                             page,
                             total,
                             self.client.get_metrics(),
@@ -1183,7 +1209,7 @@ class JitaTraderApp:
                     include_adjacent=self._include_adjacent,
                 )
                 if snapshots is not None and not self.stop_event.is_set():
-                    self.events.put(("evaluation_progress", (cycle, len(snapshots))))
+                    self.events.put(("evaluation_progress", (len(snapshots),)))
                     for type_id, snapshot in snapshots.items():
                         opportunity = evaluate_net_spread(snapshot, settings)
                         if opportunity.meets_target:
@@ -1219,9 +1245,8 @@ class JitaTraderApp:
             metrics = self.client.take_metrics()
             self.events.put(
                 (
-                    "cycle_done",
+                    "sweep_done",
                     (
-                        cycle,
                         elapsed,
                         errors,
                         metrics,
@@ -1240,25 +1265,24 @@ class JitaTraderApp:
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "market_progress":
-                    cycle, page, total, metrics = payload
+                    page, total, metrics = payload
                     network_mib = metrics["network_bytes"] / (1024 * 1024)
                     self.progress_label.setText(
-                        f"Sweep {cycle} · page {page:,}/{total:,}"
+                        f"Market sweep · page {page:,}/{total:,}"
                     )
                     self._update_market_status(
-                        f"Updating Jita market data · Sweep {cycle} · "
-                        f"page {page:,}/{total:,}",
+                        f"Updating Jita market data · page {page:,}/{total:,}",
                         (
-                            f"Sweep diagnostics · {network_mib:.1f} MiB · "
+                            f"{network_mib:.1f} MiB · "
                             f"{int(metrics['http_requests']):,} requests"
                         ),
                     )
                 elif kind == "evaluation_progress":
-                    cycle, count = payload
-                    self.progress_label.setText(f"Sweep {cycle} · Evaluating {count:,} item types")
+                    count = payload[0]
+                    self.progress_label.setText(f"Evaluating {count:,} item types")
                     self._update_market_status(
-                        f"Updating Jita market data · Sweep {cycle} · evaluating {count:,} types",
-                        "Sweep diagnostics · Processing market results",
+                        f"Updating Jita market data · evaluating {count:,} types",
+                        "Processing market results",
                     )
                 elif kind == "scan_results":
                     candidates, names, categories = payload
@@ -1327,11 +1351,11 @@ class JitaTraderApp:
                     popup = self._category_popup
                     if popup is not None and popup.isVisible():
                         popup.status_label.setText(f"Category lookup failed: {error}")
-                elif kind == "cycle_done":
-                    cycle, elapsed, errors, metrics, error_samples, type_count, candidate_count = payload
+                elif kind == "sweep_done":
+                    elapsed, errors, metrics, error_samples, type_count, candidate_count = payload
                     detail = f" · {errors} errors" if errors else ""
                     diagnostics = (
-                        f"Sweep {cycle} complete · {elapsed:,} sec · "
+                        f"Sweep complete · {elapsed:,} sec · "
                         f"{type_count:,} types · {candidate_count:,} matches · "
                         f"{metrics['network_bytes'] / (1024 * 1024):.1f} MiB · "
                         f"{int(metrics['http_requests']):,} requests"
@@ -1342,7 +1366,7 @@ class JitaTraderApp:
                     )
                     self.market_diagnostics_label.setText(diagnostics)
                     self.progress_label.setText(
-                        f"{candidate_count:,} opportunities · Sweep {cycle} complete"
+                        f"{candidate_count:,} opportunities · Sweep complete"
                     )
                 elif kind == "stopped":
                     self.scan_thread = None

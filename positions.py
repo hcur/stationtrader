@@ -954,7 +954,7 @@ class PositionsTab:
                         )
                 elif kind == "monitor_error":
                     cycle, error = payload
-                    self.status_label.setText(f"Refresh {cycle} failed: {error}")
+                    self.status_label.setText(f"Refresh failed: {error}")
                     if self.market_status_callback:
                         self.market_status_callback(
                             f"{self._character_name or 'Character'} · market positions",
