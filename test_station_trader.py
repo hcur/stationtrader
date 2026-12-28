@@ -27,11 +27,16 @@ class ThemeTest(unittest.TestCase):
 
 
 class CompetitionStatusTest(unittest.TestCase):
-    def test_competition_sort_rank_orders_low_to_high(self):
-        rank = app.JitaTraderApp._competition_sort_rank
+    def test_outbid_activity_rank_orders_low_to_high(self):
+        rank = app.JitaTraderApp._outbid_activity_rank
         self.assertLess(rank("Low"), rank("Watch (1/30m)"))
         self.assertLess(rank("Watch (1/30m)"), rank("Active (2/30m)"))
         self.assertLess(rank("Active (2/30m)"), rank("High (3/30m)"))
+
+    def test_outbid_activity_label_is_explicitly_session_local(self):
+        label = app.JitaTraderApp._outbid_activity_label("Watch (1/30m)")
+        self.assertIn("1 recent", label)
+        self.assertIn("best-buy", label)
 
     def make_app(self):
         trader = object.__new__(app.JitaTraderApp)
@@ -49,7 +54,7 @@ class CompetitionStatusTest(unittest.TestCase):
             sell_volume=20,
             observed_at=1000.0,
         )
-        self.assertEqual(trader._competition_status(34, first), "Low")
+        self.assertEqual(trader._outbid_status(34, first), "Low")
 
         for index, price in enumerate((101.0, 102.0, 103.0), start=1):
             snapshot = app.MarketSnapshot(
@@ -60,7 +65,7 @@ class CompetitionStatusTest(unittest.TestCase):
                 sell_volume=20,
                 observed_at=1000.0 + index * 60,
             )
-            status = trader._competition_status(34, snapshot)
+            status = trader._outbid_status(34, snapshot)
 
         self.assertEqual(status, "High (3/30m)")
 
@@ -74,7 +79,7 @@ class CompetitionStatusTest(unittest.TestCase):
             sell_volume=20,
             observed_at=0.0,
         )
-        trader._competition_status(35, initial)
+        trader._outbid_status(35, initial)
 
         outbid = app.MarketSnapshot(
             type_id=35,
@@ -84,7 +89,7 @@ class CompetitionStatusTest(unittest.TestCase):
             sell_volume=20,
             observed_at=60.0,
         )
-        self.assertEqual(trader._competition_status(35, outbid), "Watch (1/30m)")
+        self.assertEqual(trader._outbid_status(35, outbid), "Watch (1/30m)")
 
         expired = app.MarketSnapshot(
             type_id=35,
@@ -94,7 +99,7 @@ class CompetitionStatusTest(unittest.TestCase):
             sell_volume=20,
             observed_at=1861.0,
         )
-        self.assertEqual(trader._competition_status(35, expired), "Watch (1/30m)")
+        self.assertEqual(trader._outbid_status(35, expired), "Watch (1/30m)")
 
 
 class PositionsHelpersTest(unittest.TestCase):
@@ -226,6 +231,61 @@ class CentralMarketCacheTest(unittest.TestCase):
             client.get_metrics()["market_cache_hits"],
             1,
         )
+
+    def test_equal_best_prices_sum_remaining_volume(self):
+        client = object.__new__(app.ESIClient)
+        client._lock = threading.Lock()
+        client._market_download_lock = threading.Lock()
+        client._market_cache = None
+        client._metrics = client._empty_metrics()
+        expiration = time.time() + 60
+        client._regional_market_cache = (
+            expiration,
+            1,
+            [
+                {
+                    "location_id": app.JITA_44_STATION_ID,
+                    "type_id": 34,
+                    "volume_remain": 100,
+                    "price": 7.0,
+                    "is_buy_order": True,
+                    "order_id": 1,
+                },
+                {
+                    "location_id": app.JITA_44_STATION_ID,
+                    "type_id": 34,
+                    "volume_remain": 150,
+                    "price": 7.0,
+                    "is_buy_order": True,
+                    "order_id": 2,
+                },
+                {
+                    "location_id": app.JITA_44_STATION_ID,
+                    "type_id": 34,
+                    "volume_remain": 80,
+                    "price": 8.0,
+                    "is_buy_order": False,
+                    "order_id": 3,
+                },
+                {
+                    "location_id": app.JITA_44_STATION_ID,
+                    "type_id": 34,
+                    "volume_remain": 120,
+                    "price": 8.0,
+                    "is_buy_order": False,
+                    "order_id": 4,
+                },
+            ],
+        )
+
+        exact = client.market_snapshots(
+            threading.Event(),
+            include_exact_jita=True,
+        )
+
+        self.assertIsNotNone(exact)
+        self.assertEqual(exact[34].buy_volume, 250)
+        self.assertEqual(exact[34].sell_volume, 200)
 
 
 if __name__ == "__main__":

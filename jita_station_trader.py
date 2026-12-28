@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
 import queue
 import threading
@@ -27,7 +28,7 @@ from typing import Any, Callable
 
 import orjson
 from PyQt5.QtCore import QSize, QTimer, Qt, qInstallMessageHandler
-from PyQt5.QtGui import QIcon, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -534,11 +535,15 @@ class ESIClient:
                 if quote.buy_price is None or price > quote.buy_price:
                     quote.buy_price = price
                     quote.buy_volume = volume
+                elif price == quote.buy_price:
+                    quote.buy_volume += volume
             else:
                 quote.sell_order_count += 1
                 if quote.sell_price is None or price < quote.sell_price:
                     quote.sell_price = price
                     quote.sell_volume = volume
+                elif price == quote.sell_price:
+                    quote.sell_volume += volume
 
         observed_at = time.time()
         snapshots = {
@@ -769,7 +774,7 @@ class JitaTraderApp:
         columns = (
             "item", "buy", "buy_orders", "buy_vol",
             "sell", "sell_orders", "sell_vol",
-            "roi", "profit", "competition",
+            "roi", "profit",
         )
         headings = {
             "item": ("Item", 245),
@@ -781,7 +786,6 @@ class JitaTraderApp:
             "sell_vol": ("Sell vol", 90),
             "roi": ("Net ROI", 100),
             "profit": ("ISK / unit", 130),
-            "competition": ("Competition", 100),
         }
         self.table = QTableWidget(market_tab)
         self.table.setColumnCount(len(columns))
@@ -803,12 +807,14 @@ class JitaTraderApp:
         self._candidate_rows: list[tuple[str, ...]] = []
         outer.addWidget(self.table)
 
-        competition = QLabel(
-            "Competition: Low · Watch (1/30m) · Active (2/30m) · "
-            "High (3+/30m), where each event is a higher best-buy price."
+        volatility = QLabel(
+            "Outbid activity since app opened: "
+            "amber = 1 in 30m · orange = 2 in 30m · red = 3+ in 30m. "
+            "Volatile items are flagged; this is not historical competitiveness."
         )
-        competition.setStyleSheet(f"color: {self._palette['muted']};")
-        outer.addWidget(competition)
+        volatility.setWordWrap(True)
+        volatility.setStyleSheet(f"color: {self._palette['muted']};")
+        outer.addWidget(volatility)
 
         status_bar = QHBoxLayout()
         self.market_update_label.setStyleSheet("font-weight: 400;")
@@ -828,7 +834,7 @@ class JitaTraderApp:
         if diagnostics is not None:
             self.market_diagnostics_label.setText(diagnostics)
 
-    def _competition_status(
+    def _outbid_status(
         self,
         type_id: int,
         snapshot: MarketSnapshot,
@@ -861,8 +867,16 @@ class JitaTraderApp:
             return "Watch (1/30m)"
         return "Low"
 
+    def _competition_status(
+        self,
+        type_id: int,
+        snapshot: MarketSnapshot,
+    ) -> str:
+        """Backward-compatible name for the session-local outbid status."""
+        return self._outbid_status(type_id, snapshot)
+
     @staticmethod
-    def _competition_sort_rank(value: str) -> int:
+    def _outbid_activity_rank(value: str) -> int:
         if value.startswith("High"):
             return 3
         if value.startswith("Active"):
@@ -870,6 +884,17 @@ class JitaTraderApp:
         if value.startswith("Watch"):
             return 1
         return 0
+
+    @staticmethod
+    def _outbid_activity_label(value: str) -> str:
+        if value.startswith("High"):
+            count = value.split("(", 1)[1].split("/", 1)[0]
+            return f"{count} recent best-buy outbids in 30m"
+        if value.startswith("Active"):
+            return "2 recent best-buy outbids in 30m"
+        if value.startswith("Watch"):
+            return "1 recent best-buy outbid in 30m"
+        return "No recent best-buy outbids since app opened"
 
     def _sort_table(self, column: str) -> None:
         if self._sort_column == column:
@@ -881,7 +906,7 @@ class JitaTraderApp:
         column_index = (
             "item", "buy", "buy_orders", "buy_vol",
             "sell", "sell_orders", "sell_vol",
-            "roi", "profit", "competition",
+            "roi", "profit",
         ).index(column)
 
         def sort_key(row: tuple[str, ...]) -> tuple[bool, float | str]:
@@ -890,8 +915,6 @@ class JitaTraderApp:
                 return (True, "")
             if column == "item":
                 return (False, value.lower())
-            if column == "competition":
-                return (False, self._competition_sort_rank(value))
             try:
                 return (False, float(value.replace(",", "").replace("%", "")))
             except ValueError:
@@ -902,6 +925,7 @@ class JitaTraderApp:
 
     def _refresh_candidate_table(self) -> None:
         self.table.setRowCount(0)
+        visible_rows = 0
         for values in self._candidate_rows:
             type_id = values[-1]
             category = self._candidate_categories.get(type_id)
@@ -909,6 +933,7 @@ class JitaTraderApp:
                 category_var = self.category_checks.get(category)
                 if category_var and not category_var.isChecked():
                     continue
+            visible_rows += 1
             competition = self._candidate_competition.get(type_id)
             if competition is not None and competition.startswith("High"):
                 color = Qt.red
@@ -917,7 +942,7 @@ class JitaTraderApp:
             elif competition is not None and competition.startswith("Watch"):
                 color = Qt.yellow
             else:
-                color = Qt.green
+                color = Qt.gray
             row = self.table.rowCount()
             self.table.setRowCount(row + 1)
             for column, value in enumerate(values[:-1]):
@@ -933,9 +958,31 @@ class JitaTraderApp:
             first = self.table.item(row, 0)
             if first is not None:
                 first.setData(Qt.UserRole, type_id)
+                if competition and not competition.startswith("Low"):
+                    first.setText(f"VOLATILE · {first.text()}")
+                first.setToolTip(
+                    self._outbid_activity_label(
+                        competition or "Low"
+                    )
+                )
             if image is not None:
                 if first is not None:
                     first.setIcon(QIcon(image))
+        if visible_rows == 0:
+            row = self.table.rowCount()
+            self.table.setRowCount(row + 1)
+            message = (
+                "No opportunities match the selected item categories."
+                if self.category_enabled
+                else "No item categories are selected."
+            )
+            if not self._candidate_rows:
+                message = "No opportunities match the current criteria."
+            item = QTableWidgetItem(message)
+            item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
+            item.setForeground(QColor(self._palette["muted"]))
+            self.table.setItem(row, 0, item)
+            self.table.setSpan(row, 0, 1, self.table.columnCount())
 
     def _category_changed(self) -> None:
         self.category_enabled = {
@@ -1148,7 +1195,14 @@ class JitaTraderApp:
         }
         if any(value < 0 for value in settings.values()):
             raise ValueError("Criteria and fee values must be non-negative.")
-        pause = max(10, int(float(self.interval_edit.text())))
+        if any(not math.isfinite(value) for value in settings.values()):
+            raise ValueError("Criteria and fee values must be valid numbers.")
+        if settings["broker_pct"] + settings["sales_tax_pct"] >= 100:
+            raise ValueError("Broker fee plus sales tax must be less than 100%.")
+        interval = float(self.interval_edit.text())
+        if not math.isfinite(interval):
+            raise ValueError("Sweep pause must be a valid number.")
+        pause = max(10, int(interval))
         return settings, pause
 
     def start_scan(self) -> None:
@@ -1299,7 +1353,7 @@ class JitaTraderApp:
                     else:
                         self.category_button.setEnabled(False)
                     for type_id, snapshot, opportunity in candidates:
-                        competition = self._competition_status(type_id, snapshot)
+                        competition = self._outbid_status(type_id, snapshot)
                         self._candidate_competition[str(type_id)] = competition
                         values = (
                             names.get(type_id, f"Type {type_id}"),
@@ -1315,7 +1369,6 @@ class JitaTraderApp:
                                 if opportunity.estimated_profit_per_unit is not None
                                 else "—"
                             ),
-                            competition,
                         )
                         self._candidate_rows.append(values + (str(type_id),))
                     self._apply_categories(categories)
