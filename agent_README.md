@@ -10,7 +10,7 @@ Python 3.10+ with Tkinter installed:
 python3 jita_station_trader.py
 ```
 
-For faster JSON decoding, optionally install `orjson` in the same Python environment (`python3 -m pip install orjson`). The app falls back to Python's built-in JSON decoder if it is absent.
+Requires `orjson` in the Python environment (`python3 -m pip install orjson`).
 
 The scanner starts automatically. It fetches The Forge's paginated regional order feed in bulk, aggregates Jita 4-4 orders by item type, and displays only items that meet the configured criteria. Use **Start / apply criteria** to restart the sweep with edited settings, or **Stop scanning** to pause it.
 
@@ -28,13 +28,13 @@ The included `NetSpreadStrategy` estimates returns from buying at the highest cu
 
 - ESI exposes regional market orders, not a station-specific order-book endpoint. The app requests The Forge's paginated all-orders feed (without a `type_id` filter), then filters orders to Jita 4-4 and, by default, all NPC stations in the seven systems one jump from Jita. Perimeter is included in that scope. It does not request other regions.
 - Market pages are downloaded concurrently (up to 24 at a time) and each response requests gzip content encoding. The app discards downloaded page payloads after building compact Jita/adjacent-station summaries. A 426-page benchmark completes in roughly 16 seconds from the app rather than about 46 seconds at four/six workers.
-- Results can be filtered from an on-demand, scrollable item-category popup. Category metadata is resolved only after the candidate matches are shown, and filtering categories does not reduce the regional download.
+- Results can be filtered from an on-demand, scrollable item-category popup. Category metadata is resolved for candidate matches before the initial table is shown, and filtering categories does not reduce the regional download. Personalization, Skin, Special Edition Assets, Commodity, Blueprint, Apparel, and Ancient Relics categories are excluded initially.
+- Candidate items show 16 px EVE item icons from a 32 px cached source. Icons are downloaded in the background and appear individually as soon as they are ready.
 - The interface uses a dark Oxocarbon-inspired theme and responsive settings layout.
 - The live status line reports the current highest completed page, transferred MiB, and request count. The completed-sweep status reports elapsed time, scoped item count, matches, transferred MiB, request count, and cache hits.
 - Market JSON responses request gzip content encoding, reducing the network payload before the response is decompressed and decoded locally.
 - ESI returns this feed in pages, so a full sweep still requires multiple requests and downloads regional orders that will be discarded. However, it avoids issuing one order-book request per type. Progress, errors, and current matches are shown in the app.
 - ESI's published cache lifetime is honored using `Cache-Control: max-age` or, when ESI sends only `Cache-Control: public`, its `Expires`/`Date` headers. ESI error-limit responses are handled with a pause/retry. The sweep pause cannot make ESI publish fresh data sooner.
-- Sweep status includes wall-clock HTTP time, JSON-decoding, and order-filtering time, along with sample error details, to distinguish network latency from local parsing work.
 - The app reads public market/type-name data only. It does not access wallet or transaction history, authenticate, place orders, or perform any in-game action.
 
 These top-of-book estimates are not guaranteed fills or profit. They do not model order competition, depth beyond the best order, price changes, order duration, available ISK, or character-specific costs beyond the fee inputs. Adjust fees to match your skills and standings, then verify prices in-game before trading. Default fee values are examples, not authoritative rates.

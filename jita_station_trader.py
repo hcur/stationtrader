@@ -7,8 +7,8 @@ perform any in-game actions.
 
 from __future__ import annotations
 
-import json
 import gzip
+import json
 import os
 import queue
 import threading
@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -25,12 +26,10 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-try:
-    import orjson
-except ImportError:
-    orjson = None
+import orjson
 
-JSON_DECODER = "orjson" if orjson is not None else "stdlib json"
+from positions import PositionsTab
+from theme import apply_oxocarbon_theme
 
 ESI_ROOT = "https://esi.evetech.net/latest"
 REGION_ID = 10000002  # The Forge
@@ -46,6 +45,16 @@ ADJACENT_SYSTEM_IDS = (
     30000138,  # Ikuchi
 )
 USER_AGENT = "JitaStationTrader/1.1 (read-only market monitor)"
+DEFAULT_DISABLED_CATEGORIES = {
+    "personalization",
+    "skin",
+    "skins",
+    "special edition assets",
+    "commodity",
+    "blueprint",
+    "apparel",
+    "ancient relics",
+}
 
 
 class ESIError(RuntimeError):
@@ -69,23 +78,17 @@ class ESIClient:
         self._load_category_cache()
         self._error_pause_until = 0.0
         self._lock = threading.Lock()
+        self._market_download_lock = threading.Lock()
         self._market_cache: tuple[float, dict[int, MarketSnapshot], int, frozenset[int]] | None = None
+        self._regional_market_cache: tuple[float, int, list[Any]] | None = None
         self._metrics = self._empty_metrics()
 
     @staticmethod
     def _empty_metrics() -> dict[str, float]:
         return {
             "http_requests": 0,
-            "response_cache_hits": 0,
             "market_cache_hits": 0,
-            "json_seconds": 0.0,
-            "network_wall_seconds": 0.0,
-            "filter_seconds": 0.0,
-            "evaluation_seconds": 0.0,
-            "name_seconds": 0.0,
-            "orders_seen": 0,
             "network_bytes": 0.0,
-            "decoded_bytes": 0.0,
         }
 
     def take_metrics(self) -> dict[str, float]:
@@ -102,7 +105,6 @@ class ESIClient:
         with self._lock:
             cached = self._cache.get(url)
             if cached and cached[0] > time.time():
-                self._metrics["response_cache_hits"] += 1
                 return cached[1], cached[2]
 
         for attempt in range(3):
@@ -118,7 +120,6 @@ class ESIClient:
                 },
             )
             try:
-                request_started = time.perf_counter()
                 with urllib.request.urlopen(request, timeout=30) as response:
                     headers = {key.lower(): value for key, value in response.headers.items()}
                     encoded = response.read()
@@ -126,11 +127,8 @@ class ESIClient:
                 with self._lock:
                     self._metrics["http_requests"] += 1
                     self._metrics["network_bytes"] += len(encoded)
-                    self._metrics["decoded_bytes"] += len(raw)
-                decode_started = time.perf_counter()
                 payload = _decode_json(raw)
                 with self._lock:
-                    self._metrics["json_seconds"] += time.perf_counter() - decode_started
                     self._cache[url] = (
                         time.time() + _max_age(headers),
                         payload,
@@ -182,7 +180,6 @@ class ESIClient:
             if delay > 0:
                 time.sleep(delay)
             try:
-                request_started = time.perf_counter()
                 with urllib.request.urlopen(request, timeout=30) as response:
                     headers = {key.lower(): value for key, value in response.headers.items()}
                     remain = _int_header(headers.get("x-esi-error-limit-remain"))
@@ -191,13 +188,10 @@ class ESIClient:
                         self._error_pause_until = max(self._error_pause_until, time.time() + reset)
                     encoded = response.read()
                 raw = _decompress_response(encoded, headers)
-                decode_started = time.perf_counter()
                 payload = _decode_json(raw)
                 with self._lock:
                     self._metrics["http_requests"] += 1
                     self._metrics["network_bytes"] += len(encoded)
-                    self._metrics["decoded_bytes"] += len(raw)
-                    self._metrics["json_seconds"] += time.perf_counter() - decode_started
                 return payload
             except urllib.error.HTTPError as error:
                 headers = {key.lower(): value for key, value in error.headers.items()}
@@ -365,30 +359,11 @@ class ESIClient:
             location_ids.update(int(station_id) for station_id in system.get("stations", []))
         return frozenset(location_ids)
 
-    def market_snapshots(
+    def _download_regional_orders(
         self,
         stop_event: threading.Event,
         on_progress: Callable[[int, int], None] | None = None,
-        include_adjacent: bool = True,
-    ) -> dict[int, MarketSnapshot] | None:
-        """Fetch paginated regional orders in bulk, retaining only scoped summaries.
-
-        ESI accepts an omitted `type_id` here and returns all orders in the
-        region. This replaces one order-book request per market type with one
-        request per regional page.
-        """
-        market_started = time.perf_counter()
-        now = time.time()
-        cached = self._market_cache
-        location_ids = self.resolve_location_ids(include_adjacent)
-        if cached and cached[0] > now and cached[3] == location_ids:
-            with self._lock:
-                self._metrics["market_cache_hits"] += 1
-                self._metrics["network_wall_seconds"] = time.perf_counter() - market_started
-            if on_progress:
-                on_progress(cached[2], cached[2])
-            return cached[1]
-
+    ) -> tuple[float, int, list[Any]] | None:
         base = (
             f"{ESI_ROOT}/markets/{REGION_ID}/orders/?"
             + urllib.parse.urlencode({"datasource": "tranquility", "order_type": "all"})
@@ -397,77 +372,136 @@ class ESIClient:
         first, headers = self._get_json(first_url)
         if not isinstance(first, list):
             raise ESIError("Unexpected bulk market-orders response")
+
         pages = _int_header(headers.get("x-pages")) or 1
         expiration = time.time() + _max_age(headers)
-        # Mutable values: best-buy price/volume, then best-sell price/volume.
-        best: dict[int, list[float | int | None]] = {}
-        highest_reported_page = 1
-
-        def filter_orders(page: int, page_url: str, orders: list[Any], page_headers: dict[str, str]) -> None:
-            nonlocal expiration
-            nonlocal highest_reported_page
-            if stop_event.is_set():
-                return
-            if not isinstance(orders, list):
-                raise ESIError(f"Unexpected bulk market-orders response on page {page}")
-            expiration = min(expiration, time.time() + _max_age(page_headers))
-            filter_started = time.perf_counter()
-            for order in orders:
-                with self._lock:
-                    self._metrics["orders_seen"] += 1
-                if order.get("location_id") not in location_ids:
-                    continue
-                volume = order.get("volume_remain", 0)
-                if volume <= 0:
-                    continue
-                type_id = order["type_id"]
-                price = order["price"]
-                quote = best.get(type_id)
-                if quote is None:
-                    quote = [None, 0, None, 0]
-                    best[type_id] = quote
-                if order.get("is_buy_order"):
-                    if quote[0] is None or price > quote[0]:
-                        quote[0], quote[1] = price, volume
-                elif quote[2] is None or price < quote[2]:
-                    quote[2], quote[3] = price, volume
-            with self._lock:
-                self._metrics["filter_seconds"] += time.perf_counter() - filter_started
-                self._metrics["network_wall_seconds"] = time.perf_counter() - market_started
-            with self._lock:
-                self._cache.pop(page_url, None)
-            if page > highest_reported_page:
-                highest_reported_page = page
-                if on_progress:
-                    on_progress(highest_reported_page, pages)
-
-        if stop_event.is_set():
-            return None
-        filter_orders(1, first_url, first, headers)
+        orders: list[Any] = [
+            order for order in first
+            if isinstance(order, dict)
+        ]
+        if on_progress:
+            on_progress(1, pages)
 
         if pages > 1:
-            with ThreadPoolExecutor(max_workers=24, thread_name_prefix="esi-market") as executor:
+            with ThreadPoolExecutor(
+                max_workers=24,
+                thread_name_prefix="esi-market",
+            ) as executor:
                 futures = {}
                 for page in range(2, pages + 1):
                     page_url = base + f"&page={page}"
                     future = executor.submit(self._get_json, page_url)
                     futures[future] = (page, page_url)
 
+                completed_pages = 1
                 for future in as_completed(futures):
                     if stop_event.is_set():
                         break
                     page, page_url = futures[future]
-                    orders, page_headers = future.result()
-                    filter_orders(page, page_url, orders, page_headers)
+                    page_orders, page_headers = future.result()
+                    if not isinstance(page_orders, list):
+                        raise ESIError(
+                            f"Unexpected bulk market-orders response on page {page}"
+                        )
+                    expiration = min(
+                        expiration,
+                        time.time() + _max_age(page_headers),
+                    )
+                    orders.extend(
+                        order for order in page_orders
+                        if isinstance(order, dict)
+                    )
+                    completed_pages = max(completed_pages, page)
+                    if on_progress:
+                        on_progress(completed_pages, pages)
+
+        if stop_event.is_set():
+            return None
+        return expiration, pages, orders
+
+    def market_snapshots(
+        self,
+        stop_event: threading.Event,
+        on_progress: Callable[[int, int], None] | None = None,
+        include_adjacent: bool = True,
+        include_exact_jita: bool = False,
+    ) -> dict[int, MarketSnapshot] | None:
+        """Fetch The Forge once and derive scoped snapshots from the shared record."""
+        location_ids = (
+            frozenset({JITA_44_STATION_ID})
+            if include_exact_jita
+            else self.resolve_location_ids(include_adjacent)
+        )
+
+        scoped_cache = self._market_cache
+        if (
+            scoped_cache
+            and scoped_cache[0] > time.time()
+            and scoped_cache[3] == location_ids
+        ):
+            with self._lock:
+                self._metrics["market_cache_hits"] += 1
+            if on_progress:
+                on_progress(scoped_cache[2], scoped_cache[2])
+            return scoped_cache[1]
+
+        with self._market_download_lock:
+            if stop_event.is_set():
+                return None
+
+            regional = self._regional_market_cache
+            if regional is None or regional[0] <= time.time():
+                regional = self._download_regional_orders(
+                    stop_event,
+                    on_progress,
+                )
+                if regional is None:
+                    return None
+                self._regional_market_cache = regional
+            else:
+                with self._lock:
+                    self._metrics["market_cache_hits"] += 1
+                if on_progress:
+                    on_progress(regional[1], regional[1])
+
+        expiration, pages, orders = regional
+        if stop_event.is_set():
+            return None
+
+        best: dict[int, MarketQuote] = {}
+        for order in orders:
+            if order.get("location_id") not in location_ids:
+                continue
+            volume = order.get("volume_remain", 0)
+            if volume <= 0:
+                continue
+            type_id = order["type_id"]
+            price = order["price"]
+            quote = best.get(type_id)
+            if quote is None:
+                quote = MarketQuote()
+                best[type_id] = quote
+            if order.get("is_buy_order"):
+                quote.buy_order_count += 1
+                if quote.buy_price is None or price > quote.buy_price:
+                    quote.buy_price = price
+                    quote.buy_volume = volume
+            else:
+                quote.sell_order_count += 1
+                if quote.sell_price is None or price < quote.sell_price:
+                    quote.sell_price = price
+                    quote.sell_volume = volume
 
         observed_at = time.time()
         snapshots = {
             type_id: MarketSnapshot(
                 type_id=type_id,
-                buy_price=quote[0],
-                buy_volume=int(quote[1]),
-                sell_price=quote[2],
-                sell_volume=int(quote[3]),
+                buy_price=quote.buy_price,
+                buy_volume=quote.buy_volume,
+                sell_price=quote.sell_price,
+                sell_volume=quote.sell_volume,
+                buy_order_count=quote.buy_order_count,
+                sell_order_count=quote.sell_order_count,
                 observed_at=observed_at,
             )
             for type_id, quote in best.items()
@@ -475,8 +509,6 @@ class ESIClient:
         if stop_event.is_set():
             return None
         self._market_cache = (expiration, snapshots, pages, location_ids)
-        with self._lock:
-            self._metrics["network_wall_seconds"] = time.perf_counter() - market_started
         return snapshots
 
 
@@ -488,6 +520,18 @@ class MarketSnapshot:
     sell_price: float | None
     sell_volume: int
     observed_at: float
+    buy_order_count: int = 0
+    sell_order_count: int = 0
+
+
+@dataclass
+class MarketQuote:
+    buy_price: float | None = None
+    buy_volume: int = 0
+    sell_price: float | None = None
+    sell_volume: int = 0
+    buy_order_count: int = 0
+    sell_order_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -497,48 +541,31 @@ class Opportunity:
     meets_target: bool
 
 
-class Strategy:
-    """Strategy extension point: implement evaluate() for new approaches."""
-
-    name = "Base strategy"
-
-    def evaluate(self, snapshot: MarketSnapshot, settings: dict[str, float]) -> Opportunity:
-        raise NotImplementedError
-
-
-class NetSpreadStrategy(Strategy):
+def evaluate_net_spread(
+    snapshot: MarketSnapshot,
+    settings: dict[str, float],
+) -> Opportunity:
     """Estimate returns from joining the best buy and sell order prices."""
+    if snapshot.buy_price is None or snapshot.sell_price is None or snapshot.buy_price <= 0:
+        return Opportunity(None, None, False)
+    broker = settings["broker_pct"] / 100.0
+    sales_tax = settings["sales_tax_pct"] / 100.0
+    all_in_buy = snapshot.buy_price * (1 + broker)
+    net_sell = snapshot.sell_price * (1 - broker - sales_tax)
+    profit = net_sell - all_in_buy
+    roi = profit / all_in_buy * 100
 
-    name = "Net spread after fees"
-
-    def evaluate(self, snapshot: MarketSnapshot, settings: dict[str, float]) -> Opportunity:
-        if snapshot.buy_price is None or snapshot.sell_price is None or snapshot.buy_price <= 0:
-            return Opportunity(None, None, False)
-        broker = settings["broker_pct"] / 100.0
-        sales_tax = settings["sales_tax_pct"] / 100.0
-        all_in_buy = snapshot.buy_price * (1 + broker)
-        net_sell = snapshot.sell_price * (1 - broker - sales_tax)
-        profit = net_sell - all_in_buy
-        roi = profit / all_in_buy * 100
-
-        meets_target = (
-            roi >= settings["target_pct"] and
-            profit >= settings["min_profit"] and
-            snapshot.buy_volume >= settings["min_volume"] and
-            snapshot.sell_volume >= settings["min_volume"]
-        )
-        
-        return Opportunity(roi, profit, meets_target)
-
-
-STRATEGIES: list[Strategy] = [NetSpreadStrategy()]
+    meets_target = (
+        roi >= settings["target_pct"]
+        and profit >= settings["min_profit"]
+        and snapshot.buy_volume >= settings["min_volume"]
+        and snapshot.sell_volume >= settings["min_volume"]
+    )
+    return Opportunity(roi, profit, meets_target)
 
 
 def _decode_json(raw: bytes) -> Any:
-    """Use the optional fast decoder when installed; otherwise use stdlib JSON."""
-    if orjson is not None:
-        return orjson.loads(raw)
-    return json.loads(raw)
+    return orjson.loads(raw)
 
 
 def _decompress_response(raw: bytes, headers: dict[str, str]) -> bytes:
@@ -590,100 +617,83 @@ class JitaTraderApp:
         self.root = root
         self.root.title("Jita 4-4 Market Opportunity Scanner")
         self.root.geometry("1120x720")
+        icon_path = Path(__file__).resolve().with_name("exotic_dancers_female.png")
+        if icon_path.is_file():
+            self._app_icon = tk.PhotoImage(master=self.root, file=str(icon_path))
+            self.root.iconphoto(True, self._app_icon)
         self._apply_dark_mode()
         self.client = ESIClient()
+        self._icon_cache_dir = (
+            Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
+            / "oneshot_evetrader"
+            / "icons"
+        )
+        self._icon_images: dict[str, tk.PhotoImage] = {}
+        self._icon_job_token = 0
+        self._previous_buy_quotes: dict[int, tuple[float | None, float]] = {}
+        self._outbid_events: dict[int, deque[float]] = {}
+        self._candidate_competition: dict[str, str] = {}
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
         self.scan_thread: threading.Thread | None = None
-        self._build_ui()
-        self.root.after(100, self._process_events)
-        # The app begins discovering opportunities automatically.
-        self.root.after(500, self.start_scan)
         self._candidate_rows: list[tuple[str, ...]] = []
         self._candidate_categories: dict[str, str] = {}
         self._candidate_type_ids: list[int] = []
         self.category_checks: dict[str, tk.BooleanVar] = {}
         self.category_enabled: set[str] = set()
+        self._categories_initialized = False
         self._category_popup: tk.Toplevel | None = None
         self._category_job_token = 0
+        self._include_adjacent = True
+        self._restart_after_stop = False
+        self._settings_popup: tk.Toplevel | None = None
+        self._build_ui()
+        self.root.after(100, self._process_events)
+        # The app begins discovering opportunities automatically.
+        self.root.after(500, self.start_scan)
 
     def _apply_dark_mode(self) -> None:
-        palette = {
-            "base": "#161616",
-            "surface": "#262626",
-            "surface_alt": "#393939",
-            "border": "#525252",
-            "text": "#f2f4f8",
-            "muted": "#dde1e6",
-            "accent": "#78a9ff",
-            "cyan": "#3ddbd9",
-            "green": "#42be65",
-        }
-        self.root.configure(bg=palette["base"])
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure(".", background=palette["base"], foreground=palette["text"])
-        style.configure("TFrame", background=palette["base"])
-        style.configure("TLabelframe", background=palette["base"], foreground=palette["muted"], bordercolor=palette["border"])
-        style.configure("TLabelframe.Label", background=palette["base"], foreground=palette["cyan"])
-        style.configure("TLabel", background=palette["base"], foreground=palette["text"])
-        style.configure("TCheckbutton", background=palette["base"], foreground=palette["text"])
-        style.map(
-            "TCheckbutton",
-            background=[("active", palette["surface_alt"])],
-            foreground=[("active", palette["accent"])],
-        )
-        style.configure(
-            "TEntry",
-            fieldbackground=palette["surface"],
-            foreground=palette["text"],
-            insertcolor=palette["text"],
-            bordercolor=palette["border"],
-        )
-        style.configure(
-            "TButton",
-            background=palette["surface_alt"],
-            foreground=palette["text"],
-            bordercolor=palette["border"],
-            padding=(8, 5),
-        )
-        style.map(
-            "TButton",
-            background=[("active", palette["accent"]), ("pressed", palette["cyan"])],
-            foreground=[("active", palette["base"])],
-        )
-        style.configure(
-            "Treeview",
-            background=palette["surface"],
-            fieldbackground=palette["surface"],
-            foreground=palette["text"],
-            bordercolor=palette["border"],
-        )
-        style.configure(
-            "Treeview.Heading",
-            background=palette["surface_alt"],
-            foreground=palette["cyan"],
-            bordercolor=palette["border"],
-            relief="flat",
-        )
-        style.map(
-            "Treeview",
-            background=[("selected", palette["accent"])],
-            foreground=[("selected", palette["base"])],
-        )
-        style.map(
-            "Treeview.Heading",
-            background=[("active", palette["border"])],
-            foreground=[("active", palette["text"])],
-        )
-        self._palette = palette
+        self._palette = apply_oxocarbon_theme(self.root)
 
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=10)
+        self.market_update_var = tk.StringVar(
+            value="Market data · Waiting for the first sweep"
+        )
+        self.market_diagnostics_var = tk.StringVar(
+            value="Sweep diagnostics · Not available yet"
+        )
+        status_bar = ttk.Frame(self.root, padding=(10, 7))
+        status_bar.pack(side="bottom", fill="x")
+        ttk.Separator(status_bar, orient="horizontal").pack(fill="x", pady=(0, 5))
+        ttk.Label(
+            status_bar,
+            textvariable=self.market_update_var,
+            font=("TkDefaultFont", 9, "bold"),
+        ).pack(side="left")
+        ttk.Label(
+            status_bar,
+            textvariable=self.market_diagnostics_var,
+            foreground=self._palette["muted"],
+        ).pack(side="right")
+
+        notebook = ttk.Notebook(self.root)
+        notebook.pack(fill="both", expand=True)
+
+        market_tab = ttk.Frame(notebook)
+        positions_tab = ttk.Frame(notebook)
+        notebook.add(positions_tab, text="Market Positions")
+        notebook.add(market_tab, text="Station Trading")
+        notebook.select(positions_tab)
+
+        outer = ttk.Frame(market_tab, padding=10)
         outer.pack(fill="both", expand=True)
+
+        PositionsTab(
+            positions_tab,
+            self.root,
+            self.client,
+            market_status_callback=self._update_market_status,
+        )
 
         ttk.Label(
             outer,
@@ -694,15 +704,11 @@ class JitaTraderApp:
             outer,
             text=(
                 "Fetches The Forge's paginated regional order feed in bulk, then filters orders to Jita 4-4 "
-                "and optionally to stations in all systems one jump away. It does not download another region."
+                "and optionally to stations in adjacent systems."
             ),
             wraplength=1080,
         ).pack(anchor="w", pady=(3, 10))
 
-        settings = ttk.LabelFrame(outer, text="Opportunity criteria and costs", padding=8)
-        settings.pack(fill="x")
-        self.settings_frame = settings
-        self._setting_frames: list[ttk.Frame] = []
         self.target_var = tk.StringVar(value="5.0")
         self.broker_var = tk.StringVar(value="1.0")
         self.tax_var = tk.StringVar(value="4.5")
@@ -710,27 +716,17 @@ class JitaTraderApp:
         self.min_volume_var = tk.StringVar(value="5")
         self.interval_var = tk.StringVar(value="60")
         self.adjacent_var = tk.BooleanVar(value=True)
-        self._setting_frames.append(self._setting(settings, "Minimum net ROI %", self.target_var))
-        self._setting_frames.append(self._setting(settings, "Broker fee % per order", self.broker_var))
-        self._setting_frames.append(self._setting(settings, "Sales tax %", self.tax_var))
-        self._setting_frames.append(self._setting(settings, "Minimum ISK / unit", self.min_profit_var))
-        self._setting_frames.append(self._setting(settings, "Minimum volume at each best order", self.min_volume_var))
-        self._setting_frames.append(self._setting(settings, "Pause between full sweeps (sec)", self.interval_var))
-        adjacent_frame = ttk.Frame(settings)
-        ttk.Checkbutton(
-            adjacent_frame,
-            text="Include Jita + 1-jump systems",
-            variable=self.adjacent_var,
-        ).pack(anchor="w", pady=(15, 0))
-        self._setting_frames.append(adjacent_frame)
-        self.category_checks: dict[str, tk.BooleanVar] = {}
-        self.category_enabled: set[str] = set()
-        settings.bind("<Configure>", lambda event: self._layout_settings())
 
         controls = ttk.Frame(outer)
         controls.pack(fill="x", pady=8)
+        self.settings_button = ttk.Button(
+            controls,
+            text="Scanning settings",
+            command=self._open_settings_popup,
+        )
+        self.settings_button.pack(side="left")
         self.start_button = ttk.Button(controls, text="Start / apply criteria", command=self.start_scan)
-        self.start_button.pack(side="left")
+        self.start_button.pack(side="left", padx=(6, 0))
         self.stop_button = ttk.Button(controls, text="Stop scanning", command=self.stop_scan, state="disabled")
         self.stop_button.pack(side="left", padx=(6, 0))
         self.category_button = ttk.Button(
@@ -741,57 +737,99 @@ class JitaTraderApp:
         self.category_button.configure(state="disabled")
         self.category_button.pack(side="left", padx=(6, 0))
         self.progress_var = tk.StringVar(value="Starting automatically…")
-        ttk.Label(controls, textvariable=self.progress_var).pack(side="left", padx=12)
 
-        columns = ("item", "buy", "buy_vol", "sell", "sell_vol", "roi", "profit", "updated")
-        self.table = ttk.Treeview(outer, columns=columns, show="headings", selectmode="browse")
+        columns = (
+            "item", "buy", "buy_orders", "buy_vol",
+            "sell", "sell_orders", "sell_vol",
+            "roi", "profit", "competition",
+        )
+        self.table = ttk.Treeview(outer, columns=columns, show="tree headings", selectmode="browse")
+        self.table.heading("#0", text="")
+        self.table.column("#0", width=40, minwidth=40, stretch=False, anchor="center")
         self._sort_column = None
         self._sort_reverse = False
         self._candidate_rows: list[tuple[str, ...]] = []
         headings = {
-            "item": ("Item", 245), "buy": ("Best buy", 125), "buy_vol": ("Buy vol", 90),
-            "sell": ("Best sell", 125), "sell_vol": ("Sell vol", 90), "roi": ("Net ROI", 100),
-            "profit": ("ISK / unit", 130), "updated": ("Updated", 130),
+            "item": ("Item", 245),
+            "buy": ("Best buy", 125),
+            "buy_orders": ("Buy orders", 85),
+            "buy_vol": ("Buy vol", 90),
+            "sell": ("Best sell", 125),
+            "sell_orders": ("Sell orders", 85),
+            "sell_vol": ("Sell vol", 90),
+            "roi": ("Net ROI", 100),
+            "profit": ("ISK / unit", 130),
+            "competition": ("Competition", 100),
         }
         for key, (label, width) in headings.items():
             self.table.heading(key, text=label, command=lambda column=key: self._sort_table(column))
             self.table.column(key, width=width, anchor="w" if key == "item" else "e")
         self.table.pack(fill="both", expand=True)
-        self.table.tag_configure("good", foreground="#08752a")
+        self.table.tag_configure("good", foreground=self._palette["green"])
+        self.table.tag_configure("watch", foreground=self._palette["amber"])
+        self.table.tag_configure("active", foreground=self._palette["orange"])
+        self.table.tag_configure("high", foreground=self._palette["red"])
 
         ttk.Label(
             outer,
             text=(
-                "Read-only ESI estimates, not guaranteed fills or profit. The first full-market sweep can take "
-                "a long time because ESI provides regional order books and cache-limited data; "
-                "responses are gzip-compressed and downloaded concurrently. "
-                "Set fees to match your skills, standings, and account."
+                "Competition: Low · Watch (1/30m) · Active (2/30m) · "
+                "High (3+/30m), where each event is a higher best-buy price."
             ),
             wraplength=1080,
         ).pack(anchor="w", pady=(8, 0))
 
-    @staticmethod
-    def _setting(parent: ttk.Frame, label: str, variable: tk.StringVar) -> ttk.Frame:
-        frame = ttk.Frame(parent)
-        ttk.Label(frame, text=label).pack(anchor="w")
-        ttk.Entry(frame, textvariable=variable, width=10).pack(anchor="w")
-        return frame
+    def _update_market_status(
+        self,
+        update_text: str,
+        diagnostics: str | None = None,
+    ) -> None:
+        self.market_update_var.set(update_text)
+        if diagnostics is not None:
+            self.market_diagnostics_var.set(diagnostics)
 
-    def _layout_settings(self) -> None:
-        width = self.settings_frame.winfo_width()
-        columns = max(1, min(6, width // 155))
-        for frame in self._setting_frames:
-            frame.grid_forget()
-        for index, frame in enumerate(self._setting_frames):
-            frame.grid(
-                row=index // columns,
-                column=index % columns,
-                padx=(0, 12),
-                pady=(0, 6),
-                sticky="w",
-            )
-        for column in range(columns):
-            self.settings_frame.columnconfigure(column, weight=1)
+    def _competition_status(
+        self,
+        type_id: int,
+        snapshot: MarketSnapshot,
+    ) -> str:
+        previous = self._previous_buy_quotes.get(type_id)
+        if (
+            previous is not None
+            and previous[0] is not None
+            and snapshot.buy_price is not None
+            and snapshot.buy_price > previous[0]
+        ):
+            events = self._outbid_events.setdefault(type_id, deque())
+            events.append(snapshot.observed_at)
+
+        self._previous_buy_quotes[type_id] = (
+            snapshot.buy_price,
+            snapshot.observed_at,
+        )
+
+        cutoff = snapshot.observed_at - (30 * 60)
+        events = self._outbid_events.setdefault(type_id, deque())
+        while events and events[0] < cutoff:
+            events.popleft()
+
+        if len(events) >= 3:
+            return f"High ({len(events)}/30m)"
+        if len(events) == 2:
+            return "Active (2/30m)"
+        if len(events) == 1:
+            return "Watch (1/30m)"
+        return "Low"
+
+    @staticmethod
+    def _competition_sort_rank(value: str) -> int:
+        if value.startswith("High"):
+            return 3
+        if value.startswith("Active"):
+            return 2
+        if value.startswith("Watch"):
+            return 1
+        return 0
 
     def _sort_table(self, column: str) -> None:
         if self._sort_column == column:
@@ -808,14 +846,17 @@ class JitaTraderApp:
                 return (True, "")
             if column == "item":
                 return (False, value.lower())
-            if column == "updated":
-                return (False, value)
+            if column == "competition":
+                return (False, self._competition_sort_rank(value))
             try:
                 return (False, float(value.replace(",", "").replace("%", "")))
             except ValueError:
                 return (False, value)
 
         self._candidate_rows.sort(key=sort_key, reverse=self._sort_reverse)
+        self._refresh_candidate_table()
+
+    def _refresh_candidate_table(self) -> None:
         for row_id in self.table.get_children():
             self.table.delete(row_id)
         for values in self._candidate_rows:
@@ -825,8 +866,27 @@ class JitaTraderApp:
                 category_var = self.category_checks.get(category)
                 if category_var and not category_var.get():
                     continue
+            competition = self._candidate_competition.get(type_id)
+            if competition is not None and competition.startswith("High"):
+                tag = "high"
+            elif competition is not None and competition.startswith("Active"):
+                tag = "active"
+            elif competition is not None and competition.startswith("Watch"):
+                tag = "watch"
+            else:
+                tag = "good"
+            options: dict[str, Any] = {
+                "values": values[:-1],
+                "tags": (tag,),
+            }
+            image = self._icon_images.get(type_id)
+            if image is not None:
+                options["image"] = image
             self.table.insert(
-                "", "end", iid=type_id, values=values[:-1], tags=("good",)
+                "",
+                "end",
+                iid=type_id,
+                **options,
             )
 
     def _category_changed(self) -> None:
@@ -835,16 +895,127 @@ class JitaTraderApp:
             for category, var in self.category_checks.items()
             if var.get()
         }
-        for row_id in self.table.get_children():
-            self.table.delete(row_id)
-        for values in self._candidate_rows:
-            type_id = values[-1]
-            category = self._candidate_categories.get(type_id)
-            if category and category not in self.category_enabled:
-                continue
-            self.table.insert(
-                "", "end", iid=type_id, values=values[:-1], tags=("good",)
+        self._refresh_candidate_table()
+
+    def _apply_categories(self, categories: dict[int, str]) -> None:
+        self._candidate_categories = {
+            str(type_id): category
+            for type_id, category in categories.items()
+        }
+        resolved_categories = set(categories.values())
+        if not self._categories_initialized:
+            self.category_enabled = {
+                category
+                for category in resolved_categories
+                if category.strip().casefold() not in DEFAULT_DISABLED_CATEGORIES
+            }
+            self._categories_initialized = True
+        else:
+            new_categories = resolved_categories - set(self.category_checks)
+            self.category_enabled = (
+                self.category_enabled & resolved_categories
+            ) | {
+                category
+                for category in new_categories
+                if category.strip().casefold() not in DEFAULT_DISABLED_CATEGORIES
+            }
+        self.category_checks = {
+            category: tk.BooleanVar(
+                value=category in self.category_enabled,
+                master=self.root,
             )
+            for category in sorted(resolved_categories)
+        }
+
+    def _open_settings_popup(self) -> None:
+        if self._settings_popup is not None and self._settings_popup.winfo_exists():
+            self._settings_popup.lift()
+            self._settings_popup.focus()
+            return
+
+        popup = tk.Toplevel(self.root)
+        popup.title("Scanning settings")
+        popup.geometry("520x390")
+        popup.minsize(520, 390)
+        popup.configure(bg=self._palette["base"])
+        popup.transient(self.root)
+
+        header = ttk.Frame(popup, padding=(24, 18, 24, 12))
+        header.pack(fill="x")
+        ttk.Label(
+            header,
+            text="Scanning settings",
+            font=("TkDefaultFont", 14, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Tune opportunity criteria and scan timing.",
+            foreground=self._palette["muted"],
+        ).pack(anchor="w", pady=(3, 0))
+
+        ttk.Separator(popup, orient="horizontal").pack(fill="x", padx=24)
+
+        body = ttk.Frame(popup, padding=(24, 16, 24, 12))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+
+        fields = (
+            ("Minimum net ROI %", self.target_var),
+            ("Broker fee % per order", self.broker_var),
+            ("Sales tax %", self.tax_var),
+            ("Minimum ISK / unit", self.min_profit_var),
+            ("Minimum volume at best order", self.min_volume_var),
+            ("Pause between sweeps (sec)", self.interval_var),
+        )
+        for row, (label, variable) in enumerate(fields):
+            ttk.Label(body, text=label).grid(
+                row=row,
+                column=0,
+                sticky="w",
+                padx=(0, 18),
+                pady=(0, 10),
+            )
+            ttk.Entry(body, textvariable=variable, width=14).grid(
+                row=row,
+                column=1,
+                sticky="e",
+                pady=(0, 10),
+            )
+
+        ttk.Checkbutton(
+            body,
+            text="Include Jita + 1-jump systems",
+            variable=self.adjacent_var,
+        ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        footer = ttk.Frame(popup, padding=(24, 10, 24, 18))
+        footer.pack(fill="x")
+
+        def close_popup() -> None:
+            if popup.winfo_exists():
+                popup.destroy()
+            if self._settings_popup is popup:
+                self._settings_popup = None
+
+        def apply_and_start() -> None:
+            close_popup()
+            self.start_scan()
+
+        ttk.Button(footer, text="Cancel", command=close_popup).pack(side="right")
+        ttk.Button(
+            footer,
+            text="Apply & start",
+            command=apply_and_start,
+        ).pack(side="right", padx=(0, 8))
+
+        popup.protocol("WM_DELETE_WINDOW", close_popup)
+        self._settings_popup = popup
+        popup.transient(self.root)
+        popup.grab_set()
+        popup.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - popup.winfo_width()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - popup.winfo_height()) // 2
+        popup.geometry(f"+{x}+{y}")
 
     def _open_category_popup(self) -> None:
         if self._category_popup is not None and self._category_popup.winfo_exists():
@@ -909,6 +1080,59 @@ class JitaTraderApp:
             self.events.put(("categories_error", (token, str(error))))
         else:
             self.events.put(("categories_ready", (token, categories)))
+
+    def _start_icon_loading(self, type_ids: list[int]) -> None:
+        missing = [str(type_id) for type_id in type_ids if str(type_id) not in self._icon_images]
+        if not missing:
+            return
+        self._icon_job_token += 1
+        token = self._icon_job_token
+        threading.Thread(
+            target=self._icon_worker,
+            args=(missing, token),
+            daemon=True,
+        ).start()
+
+    def _icon_worker(self, type_ids: list[str], token: int) -> None:
+        try:
+            self._icon_cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+        def fetch_icon(type_id: str) -> tuple[str, str] | None:
+            try:
+                cache_path = self._icon_cache_dir / f"{type_id}.png"
+                if cache_path.is_file():
+                    if cache_path.stat().st_size == 0:
+                        cache_path.unlink()
+                    else:
+                        return type_id, str(cache_path)
+                if not cache_path.is_file():
+                    url = f"https://images.evetech.net/types/{type_id}/icon?size=32"
+                    request = urllib.request.Request(
+                        url,
+                        headers={"User-Agent": USER_AGENT},
+                    )
+                    with urllib.request.urlopen(request, timeout=15) as response:
+                        data = response.read()
+                    temporary = cache_path.with_suffix(".tmp")
+                    temporary.write_bytes(data)
+                    temporary.replace(cache_path)
+                if not data:
+                    return None
+                return type_id, str(cache_path)
+            except (OSError, urllib.error.URLError, TimeoutError):
+                return None
+
+        with ThreadPoolExecutor(
+            max_workers=8,
+            thread_name_prefix="eve-item-icon",
+        ) as executor:
+            futures = [executor.submit(fetch_icon, type_id) for type_id in type_ids]
+            for future in as_completed(futures):
+                result = future.result()
+                if result is not None:
+                    self.events.put(("icons_ready", (token, result)))
 
     def _populate_category_popup(self) -> None:
         popup = self._category_popup
@@ -1002,34 +1226,33 @@ class JitaTraderApp:
                             self.client.get_metrics(),
                         ))
                     ),
-                    include_adjacent=getattr(self, "_include_adjacent", True),
+                    include_adjacent=self._include_adjacent,
                 )
                 if snapshots is not None and not self.stop_event.is_set():
                     self.events.put(("evaluation_progress", (cycle, len(snapshots))))
-                    evaluation_started = time.perf_counter()
                     for type_id, snapshot in snapshots.items():
-                        opportunity = STRATEGIES[0].evaluate(snapshot, settings)
+                        opportunity = evaluate_net_spread(snapshot, settings)
                         if opportunity.meets_target:
                             candidates.append((type_id, snapshot, opportunity))
-                    with self.client._lock:
-                        self.client._metrics["evaluation_seconds"] += (
-                            time.perf_counter() - evaluation_started
-                        )
 
                     try:
-                        name_started = time.perf_counter()
                         names = self.client.resolve_type_names(
                             [type_id for type_id, _, _ in candidates]
                         )
-                        with self.client._lock:
-                            self.client._metrics["name_seconds"] += (
-                                time.perf_counter() - name_started
-                            )
                     except Exception as error:
                         errors += 1
                         error_samples.append(f"Item-name lookup: {error}")
+                    categories: dict[int, str] = {}
+                    if candidates and not self.stop_event.is_set():
+                        try:
+                            categories = self.client.resolve_market_categories(
+                                [type_id for type_id, _, _ in candidates]
+                            )
+                        except Exception as error:
+                            errors += 1
+                            error_samples.append(f"Item-category lookup: {error}")
                     if not self.stop_event.is_set():
-                        self.events.put(("scan_results", (candidates, names)))
+                        self.events.put(("scan_results", (candidates, names, categories)))
             except Exception as error:
                 # A failed page makes the bulk snapshot incomplete. Keep the
                 # last complete result set and report the failing request.
@@ -1066,64 +1289,84 @@ class JitaTraderApp:
                     cycle, page, total, metrics = payload
                     network_mib = metrics["network_bytes"] / (1024 * 1024)
                     self.progress_var.set(
-                        f"Sweep {cycle} · page {page:,}/{total:,} · "
-                        f"{network_mib:.1f} MiB · "
-                        f"{int(metrics['http_requests']):,} requests"
+                        f"Sweep {cycle} · page {page:,}/{total:,}"
+                    )
+                    self._update_market_status(
+                        f"Updating Jita market data · Sweep {cycle} · "
+                        f"page {page:,}/{total:,}",
+                        (
+                            f"Sweep diagnostics · {network_mib:.1f} MiB · "
+                            f"{int(metrics['http_requests']):,} requests"
+                        ),
                     )
                 elif kind == "evaluation_progress":
                     cycle, count = payload
-                    self.progress_var.set(
-                        f"Sweep {cycle}: evaluating Jita 4-4 orders for {count:,} item types…"
+                    self.progress_var.set(f"Sweep {cycle} · Evaluating {count:,} item types")
+                    self._update_market_status(
+                        f"Updating Jita market data · Sweep {cycle} · evaluating {count:,} types",
+                        "Sweep diagnostics · Processing market results",
                     )
                 elif kind == "scan_results":
-                    candidates, names = payload
+                    candidates, names, categories = payload
                     self._candidate_rows = []
-                    self._candidate_categories = {}
+                    self._candidate_competition = {}
                     self._candidate_type_ids = [type_id for type_id, _, _ in candidates]
+                    if candidates:
+                        observed_at = max(snapshot.observed_at for _, snapshot, _ in candidates)
+                        self._update_market_status(
+                            f"Last updated: {time.strftime('%H:%M:%S', time.localtime(observed_at))}",
+                        )
                     if self._candidate_type_ids:
                         self.category_button.configure(state="normal")
                     else:
                         self.category_button.configure(state="disabled")
-                    for row_id in self.table.get_children():
-                        self.table.delete(row_id)
                     for type_id, snapshot, opportunity in candidates:
+                        competition = self._competition_status(type_id, snapshot)
+                        self._candidate_competition[str(type_id)] = competition
                         values = (
                             names.get(type_id, f"Type {type_id}"),
                             f"{snapshot.buy_price:,.2f}" if snapshot.buy_price is not None else "—",
+                            f"{snapshot.buy_order_count:,}",
                             f"{snapshot.buy_volume:,}",
                             f"{snapshot.sell_price:,.2f}" if snapshot.sell_price is not None else "—",
+                            f"{snapshot.sell_order_count:,}",
                             f"{snapshot.sell_volume:,}",
                             f"{opportunity.net_roi_pct:.2f}%" if opportunity.net_roi_pct is not None else "—",
-                            f"{opportunity.estimated_profit_per_unit:,.2f}" if opportunity.estimated_profit_per_unit is not None else "—",
-                            time.strftime("%H:%M:%S", time.localtime(snapshot.observed_at)),
+                            (
+                                f"{opportunity.estimated_profit_per_unit:,.2f}"
+                                if opportunity.estimated_profit_per_unit is not None
+                                else "—"
+                            ),
+                            competition,
                         )
                         self._candidate_rows.append(values + (str(type_id),))
-                        self.table.insert(
-                            "", "end", iid=str(type_id), values=values, tags=("good",)
+                    self._apply_categories(categories)
+                    self._refresh_candidate_table()
+                    self._start_icon_loading(self._candidate_type_ids)
+                elif kind == "icons_ready":
+                    token, icons = payload
+                    if token != self._icon_job_token:
+                        continue
+                    type_id, icon_path = icons
+                    if type_id in self._icon_images:
+                        continue
+                    try:
+                        source = tk.PhotoImage(
+                            master=self.root,
+                            file=icon_path,
+                            format="png",
                         )
+                        icon = source.subsample(2, 2)
+                        self._icon_images[type_id] = icon
+                    except tk.TclError:
+                        continue
+                    if str(type_id) in self.table.get_children():
+                        self.table.item(str(type_id), image=icon)
                 elif kind == "categories_ready":
                     token, categories = payload
                     if token != self._category_job_token:
                         continue
-                    self._candidate_categories = {
-                        str(type_id): category
-                        for type_id, category in categories.items()
-                    }
-                    resolved_categories = set(categories.values())
-                    if not self.category_enabled:
-                        self.category_enabled = resolved_categories
-                    else:
-                        new_categories = resolved_categories - set(self.category_checks)
-                        self.category_enabled = (
-                            self.category_enabled & resolved_categories
-                        ) | new_categories
-                    self.category_checks = {}
-                    for category in resolved_categories:
-                        self.category_checks[category] = tk.BooleanVar(
-                            value=category in self.category_enabled,
-                            master=self.root,
-                        )
-                    self.category_checks = dict(sorted(self.category_checks.items()))
+                    self._apply_categories(categories)
                     self._populate_category_popup()
                     self._category_changed()
                 elif kind == "categories_error":
@@ -1136,22 +1379,25 @@ class JitaTraderApp:
                 elif kind == "cycle_done":
                     cycle, elapsed, errors, metrics, error_samples, type_count, candidate_count = payload
                     detail = f" · {errors} errors" if errors else ""
-                    self.progress_var.set(
+                    diagnostics = (
                         f"Sweep {cycle} complete · {elapsed:,} sec · "
-                        f"{type_count:,} Jita types · {candidate_count:,} matches · "
+                        f"{type_count:,} types · {candidate_count:,} matches · "
                         f"{metrics['network_bytes'] / (1024 * 1024):.1f} MiB · "
-                        f"{int(metrics['http_requests']):,} requests · "
-                        f"{int(metrics['market_cache_hits']):,} cache hit(s)"
+                        f"{int(metrics['http_requests']):,} requests"
                         f"{detail}"
                     )
-                elif kind == "fatal":
-                    self.progress_var.set(f"Scan failed: {payload}")
-                    messagebox.showerror("ESI scan error", str(payload))
+                    self.market_update_var.set(
+                        f"Last updated: {time.strftime('%H:%M:%S', time.localtime())}"
+                    )
+                    self.market_diagnostics_var.set(diagnostics)
+                    self.progress_var.set(
+                        f"{candidate_count:,} opportunities · Sweep {cycle} complete"
+                    )
                 elif kind == "stopped":
                     self.scan_thread = None
                     self.stop_button.configure(state="disabled")
                     self.start_button.configure(state="normal")
-                    if getattr(self, "_restart_after_stop", False):
+                    if self._restart_after_stop:
                         self._restart_after_stop = False
                         self.start_scan()
                     else:
