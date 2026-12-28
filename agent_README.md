@@ -1,12 +1,13 @@
 # Jita 4-4 Market Opportunity Scanner
 
-A read-only Python/Tkinter app that automatically searches for station-trading spread opportunities at **Jita IV - Moon 4 - Caldari Navy Assembly Plant**. It uses CCP's official public ESI REST API, with no third-party Python packages or EVE login required.
+A read-only Python/PyQt app that automatically searches for station-trading spread opportunities at **Jita IV - Moon 4 - Caldari Navy Assembly Plant**. It uses CCP's official public ESI REST API and the Nix shell supplies its GUI dependencies.
 
 ## Run
 
-Python 3.10+ with Tkinter installed:
+Enter the Nix shell so the PyQt/Qt runtime and plugins are available:
 
 ```bash
+nix-shell
 python3 jita_station_trader.py
 ```
 

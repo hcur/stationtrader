@@ -6,8 +6,17 @@ in pkgs.mkShell {
   packages = [
     (pkgs.python3.withPackages (python-pkgs: with python-pkgs; [
       orjson
-      tkinter
+      pyqt5
       ]
     ))
+    pkgs.libsForQt5.qtbase
+    pkgs.lato
+    pkgs.cantarell-fonts
+    pkgs.xvfb-run
   ];
+  shellHook = ''
+    export QT_PLUGIN_PATH="${pkgs.libsForQt5.qtbase}/lib/qt-5.15.19/plugins"
+    export QT_QPA_PLATFORM=xcb
+    export QT_LOGGING_RULES="qt.core.settings.warning=false"
+  '';
 }

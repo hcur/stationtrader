@@ -9,4 +9,4 @@ stationtrader comes with a nix-shell file; just navigate to the project's direct
     nix-shell
     python3 jita_station_trader.py
 
-and the GUI will open.
+and the PyQt/Qt GUI will open.

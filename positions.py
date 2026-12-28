@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import threading
 import time
-import tkinter as tk
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -20,8 +19,26 @@ import webbrowser
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from tkinter import messagebox, simpledialog, ttk
 from typing import Any
+
+from PyQt5.QtCore import QSize, QTimer, Qt
+from PyQt5.QtGui import QIcon, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication,
+    QDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from theme import PALETTE
 
@@ -110,7 +127,7 @@ def open_json_request(request: urllib.request.Request) -> Any:
     """Open a SSO request, retrying enhanced-rate-limit responses."""
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=15) as response:
                 return _decode_json(response.read())
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", errors="replace").strip()
@@ -133,8 +150,8 @@ class PositionsTab:
 
     def __init__(
         self,
-        parent: ttk.Frame,
-        root: tk.Tk,
+        parent: QWidget,
+        root: QMainWindow,
         client: Any,
         market_status_callback: Any = None,
     ) -> None:
@@ -144,6 +161,7 @@ class PositionsTab:
         self.market_status_callback = market_status_callback
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stop_event = threading.Event()
+        self._refresh_now_event = threading.Event()
         self.monitor_thread: threading.Thread | None = None
         self._auth_thread: threading.Thread | None = None
         self._auth_cancel_event = threading.Event()
@@ -157,14 +175,14 @@ class PositionsTab:
             / "oneshot_evetrader"
             / "position-icons"
         )
-        self._icon_images: dict[int, tk.PhotoImage] = {}
+        self._icon_images: dict[int, QPixmap] = {}
         self._icon_job_token = 0
         self._portrait_cache_dir = (
             Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
             / "oneshot_evetrader"
             / "portraits"
         )
-        self._portrait_image: tk.PhotoImage | None = None
+        self._portrait_image: QPixmap | None = None
         self._token_path = (
             Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache")))
             / "oneshot_evetrader"
@@ -177,84 +195,75 @@ class PositionsTab:
         )
         self._build_ui()
         self._load_saved_session()
-        self.root.after(100, self._process_events)
+        QTimer.singleShot(100, self._process_events)
 
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.parent, padding=(16, 14))
-        outer.pack(fill="both", expand=True)
+        outer = QVBoxLayout(self.parent)
+        outer.setContentsMargins(16, 14, 16, 14)
+        title = QLabel("Market Positions")
+        title.setStyleSheet("font-size: 16px; font-weight: 400;")
+        outer.addWidget(title)
+        subtitle = QLabel("Authenticate a character to monitor live wallet balance and open market orders.")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet(f"color: {PALETTE['muted']};")
+        outer.addWidget(subtitle)
 
-        ttk.Label(
-            outer,
-            text="Market Positions",
-            style="Title.TLabel",
-        ).pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="Authenticate a character to monitor live wallet balance and open market orders.",
-            style="Subtitle.TLabel",
-            wraplength=1080,
-        ).pack(anchor="w", pady=(4, 12))
+        auth = QWidget()
+        auth_layout = QHBoxLayout(auth)
+        auth_layout.setContentsMargins(10, 8, 10, 8)
+        outer.addWidget(auth)
+        self.client_id_edit = QLineEdit(os.environ.get("EVE_ESI_CLIENT_ID", ""))
+        self.callback_uri_edit = QLineEdit(OAUTH_CALLBACK_URI)
+        setup_button = QPushButton("ESI setup")
+        setup_button.clicked.connect(self._open_setup_popup)
+        auth_layout.addWidget(setup_button)
+        self.login_button = QPushButton("Authenticate with EVE Online")
+        self.login_button.clicked.connect(self.start_login)
+        self.login_button.setObjectName("accent")
+        auth_layout.addWidget(self.login_button)
+        self.cancel_login_button = QPushButton("Cancel login")
+        self.cancel_login_button.clicked.connect(self.cancel_login)
+        self.cancel_login_button.setEnabled(False)
+        auth_layout.addWidget(self.cancel_login_button)
+        self.logout_button = QPushButton("Log out")
+        self.logout_button.clicked.connect(self.logout)
+        self.logout_button.setEnabled(False)
+        auth_layout.addWidget(self.logout_button)
+        auth_layout.addStretch()
 
-        auth = ttk.LabelFrame(
-            outer,
-            text="EVE ESI authentication",
-            padding=(12, 10),
-            style="Card.TLabelframe",
-        )
-        auth.pack(fill="x", pady=(0, 10))
-        self.client_id_var = tk.StringVar(
-            value=os.environ.get("EVE_ESI_CLIENT_ID", ""),
-            master=self.root,
-        )
-        self.callback_uri_var = tk.StringVar(
-            value=OAUTH_CALLBACK_URI,
-            master=self.root,
-        )
-        ttk.Button(
-            auth,
-            text="ESI setup",
-            command=self._open_setup_popup,
-        ).pack(side="left")
-        self.login_button = ttk.Button(
-            auth,
-            text="Authenticate with EVE Online",
-            command=self.start_login,
-            style="Accent.TButton",
-        )
-        self.login_button.pack(side="left", padx=(6, 0))
-        self.cancel_login_button = ttk.Button(
-            auth,
-            text="Cancel login",
-            command=self.cancel_login,
-            state="disabled",
-        )
-        self.cancel_login_button.pack(side="left", padx=(6, 0))
-        self.logout_button = ttk.Button(auth, text="Log out", command=self.logout, state="disabled")
-        self.logout_button.pack(side="left", padx=(6, 0))
+        summary = QHBoxLayout()
+        self.portrait_label = QLabel()
+        self.portrait_label.setFixedSize(32, 32)
+        summary.addWidget(self.portrait_label)
+        self.character_label = QLabel("Not authenticated")
+        self.wallet_label = QLabel("Wallet: —")
+        character_label = self.character_label
+        character_label.setStyleSheet("font-weight: 400;")
+        summary.addWidget(character_label)
+        summary.addSpacing(20)
+        summary.addWidget(self.wallet_label)
+        summary.addStretch()
+        outer.addLayout(summary)
 
-        summary = ttk.Frame(outer)
-        summary.pack(fill="x", pady=(8, 8))
-        self.portrait_label = ttk.Label(summary, text="")
-        self.portrait_label.pack(side="left", padx=(0, 8))
-        self.character_var = tk.StringVar(value="Not authenticated", master=self.root)
-        self.wallet_var = tk.StringVar(value="Wallet: —", master=self.root)
-        ttk.Label(summary, textvariable=self.character_var, font=("TkDefaultFont", 11, "bold")).pack(side="left")
-        ttk.Label(summary, textvariable=self.wallet_var).pack(side="left", padx=(20, 0))
+        controls = QHBoxLayout()
+        self.interval_edit = QLineEdit("30")
+        self.status_label = QLabel("Waiting for authentication.")
+        controls.addWidget(self.status_label)
+        controls.addStretch()
+        self.refresh_button = QPushButton("Refresh now")
+        self.refresh_button.clicked.connect(self.start_monitoring)
+        self.stop_positions_button = QPushButton("Stop monitoring")
+        self.stop_positions_button.clicked.connect(self.stop_monitoring)
+        self.stop_positions_button.setEnabled(False)
+        controls.addWidget(self.refresh_button)
+        controls.addWidget(self.stop_positions_button)
+        outer.addLayout(controls)
 
-        controls = ttk.Frame(outer)
-        controls.pack(fill="x", pady=(0, 8))
-        self.interval_var = tk.StringVar(value="30", master=self.root)
-        self.status_var = tk.StringVar(value="Waiting for authentication.", master=self.root)
-        ttk.Label(controls, textvariable=self.status_var).pack(side="left", padx=12)
-
-        self.notification_var = tk.StringVar(value="No position alerts.", master=self.root)
-        notification = ttk.Label(
-            outer,
-            textvariable=self.notification_var,
-            foreground=PALETTE["amber"],
-            wraplength=1080,
-        )
-        notification.pack(anchor="w", pady=(0, 8))
+        self.notification_label = QLabel("No position alerts.")
+        notification = self.notification_label
+        notification.setStyleSheet(f"color: {PALETTE['amber']};")
+        notification.setWordWrap(True)
+        outer.addWidget(notification)
 
         columns = (
             "side",
@@ -267,14 +276,6 @@ class PositionsTab:
             "status",
             "location",
         )
-        self.table = ttk.Treeview(
-            outer,
-            columns=columns,
-            show="tree headings",
-            selectmode="browse",
-        )
-        self.table.heading("#0", text="")
-        self.table.column("#0", width=40, minwidth=40, stretch=False, anchor="center")
         headings = {
             "side": ("Side", 70),
             "item": ("Item", 220),
@@ -286,12 +287,19 @@ class PositionsTab:
             "status": ("Position", 100),
             "location": ("Location", 115),
         }
-        for key, (label, width) in headings.items():
-            self.table.heading(key, text=label)
-            self.table.column(key, width=width, anchor="w" if key in ("side", "item") else "e")
-        self.table.pack(fill="both", expand=True)
-        self.table.tag_configure("good", foreground=PALETTE["green"])
-        self.table.tag_configure("alert", foreground=PALETTE["red"])
+        self.table = QTableWidget(self.parent)
+        self.table.setColumnCount(len(columns))
+        self.table.setHorizontalHeaderLabels([headings[key][0] for key in columns])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setIconSize(QSize(32, 32))
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        for index, key in enumerate(columns):
+            self.table.setColumnWidth(index, headings[key][1])
+        outer.addWidget(self.table)
 
     def _load_saved_session(self) -> None:
         try:
@@ -299,9 +307,9 @@ class PositionsTab:
             saved_client_id = str(data.get("client_id") or "")
             saved_callback_uri = str(data.get("callback_uri") or "")
             if saved_client_id:
-                self.client_id_var.set(saved_client_id)
+                self.client_id_edit.setText(saved_client_id)
             if saved_callback_uri:
-                self.callback_uri_var.set(saved_callback_uri)
+                self.callback_uri_edit.setText(saved_callback_uri)
         except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError, ValueError):
             pass
 
@@ -314,15 +322,18 @@ class PositionsTab:
                 self._character_name = str(data.get("character_name") or "")
                 saved_client_id = str(data.get("client_id") or "")
                 if saved_client_id:
-                    self.client_id_var.set(saved_client_id)
+                    self.client_id_edit.setText(saved_client_id)
                 if self._character_name:
-                    self.character_var.set(self._character_name)
+                    self.character_label.setText(self._character_name)
                     if self._character_id:
                         self._load_character_portrait(self._character_id)
-                self.login_button.configure(state="disabled")
-                self.logout_button.configure(state="normal")
-                self.status_var.set("Saved authentication found. Start monitoring.")
-                self.root.after(500, self.start_monitoring)
+                self.login_button.setEnabled(False)
+                self.logout_button.setEnabled(True)
+                self.status_label.setText("Saved authentication found. Start monitoring.")
+                self._log_positions_event(
+                    f"Saved session loaded for character {self._character_name}"
+                )
+                self.start_monitoring()
         except (FileNotFoundError, json.JSONDecodeError, OSError, TypeError, ValueError):
             pass
 
@@ -339,13 +350,15 @@ class PositionsTab:
             pass
         except OSError:
             pass
-        self.character_var.set("Not authenticated")
-        self.portrait_label.configure(image="")
+        self.character_label.setText("Not authenticated")
+        self.portrait_label.clear()
         self._portrait_image = None
-        self.wallet_var.set("Wallet: —")
-        self.status_var.set("Logged out.")
-        self.login_button.configure(state="normal")
-        self.logout_button.configure(state="disabled")
+        self.wallet_label.setText("Wallet: —")
+        self.status_label.setText("Logged out.")
+        self.login_button.setEnabled(True)
+        self.logout_button.setEnabled(False)
+        self.stop_positions_button.setEnabled(False)
+        self.refresh_button.setEnabled(True)
 
     def _save_client_id(self, client_id: str) -> None:
         try:
@@ -354,7 +367,7 @@ class PositionsTab:
             temporary.write_text(
                 json.dumps({
                     "client_id": client_id,
-                    "callback_uri": self.callback_uri_var.get().strip(),
+                    "callback_uri": self.callback_uri_edit.text().strip(),
                 }),
                 encoding="utf-8",
             )
@@ -365,10 +378,17 @@ class PositionsTab:
             pass
 
     def _copy_text(self, text: str) -> None:
-        self.root.clipboard_clear()
-        self.root.clipboard_append(text)
-        self.root.update()
-        self.status_var.set("Callback URL copied. Register it exactly in the EVE application.")
+        QApplication.clipboard().setText(text)
+        self.status_label.setText("Callback URL copied. Register it exactly in the EVE application.")
+
+    def _log_positions_event(self, message: str) -> None:
+        try:
+            log_path = self._token_path.parent / "positions.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        except OSError:
+            pass
 
     def _load_character_portrait(self, character_id: int) -> None:
         threading.Thread(
@@ -399,66 +419,55 @@ class PositionsTab:
             pass
 
     def _open_setup_popup(self) -> None:
-        popup = tk.Toplevel(self.root)
-        popup.title("EVE SSO setup")
-        popup.transient(self.root)
-        popup.resizable(False, False)
-        popup.grab_set()
-
-        frame = ttk.Frame(popup, padding=12)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(
-            frame,
-            text="EVE Developer application",
-            font=("TkDefaultFont", 11, "bold"),
-        ).pack(anchor="w")
-
-        client_frame = ttk.Frame(frame)
-        client_frame.pack(fill="x", pady=(8, 6))
-        ttk.Label(client_frame, text="Client ID", width=14).pack(side="left")
-        ttk.Entry(
-            client_frame,
-            textvariable=self.client_id_var,
-            width=38,
-            show="•",
-        ).pack(side="left")
-
-        callback_frame = ttk.Frame(frame)
-        callback_frame.pack(fill="x", pady=(0, 8))
-        ttk.Label(callback_frame, text="Callback URL", width=14).pack(side="left")
-        callback_entry = ttk.Entry(callback_frame, width=38)
-        callback_entry.insert(0, self.callback_uri_var.get())
-        callback_entry.pack(side="left")
+        popup = QDialog(self.root)
+        popup.setWindowTitle("EVE SSO setup")
+        popup.setWindowModality(Qt.ApplicationModal)
+        popup.resize(520, 180)
+        layout = QVBoxLayout(popup)
+        title = QLabel("EVE Developer application")
+        title.setStyleSheet("font-weight: 400;")
+        layout.addWidget(title)
+        client_row = QHBoxLayout()
+        client_row.addWidget(QLabel("Client ID"))
+        self.client_id_edit.setEchoMode(QLineEdit.Password)
+        self.client_id_edit.setMaximumWidth(520)
+        client_row.addWidget(self.client_id_edit)
+        layout.addLayout(client_row)
+        callback_row = QHBoxLayout()
+        callback_row.addWidget(QLabel("Callback URL"))
+        callback_entry = QLineEdit(self.callback_uri_edit.text())
+        callback_entry.setMaximumWidth(520)
+        callback_row.addWidget(callback_entry)
+        layout.addLayout(callback_row)
 
         def save_setup() -> None:
-            self.callback_uri_var.set(callback_entry.get().strip())
-            self._save_client_id(self.client_id_var.get().strip())
-            popup.destroy()
-            self.status_var.set("ESI setup saved.")
+            self.callback_uri_edit.setText(callback_entry.text().strip())
+            self._save_client_id(self.client_id_edit.text().strip())
+            popup.close()
+            self.status_label.setText("ESI setup saved.")
 
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x")
-        ttk.Button(
-            buttons,
-            text="Open EVE developer applications",
-            command=lambda: webbrowser.open(
-                "https://developers.eveonline.com/applications"
-            ),
-        ).pack(side="left")
-        ttk.Button(
-            buttons,
-            text="Copy callback",
-            command=lambda: self._copy_text(callback_entry.get().strip()),
-        ).pack(side="left", padx=(6, 0))
-        ttk.Button(buttons, text="Save", command=save_setup).pack(side="right")
-        ttk.Button(buttons, text="Cancel", command=popup.destroy).pack(
-            side="right",
-            padx=(0, 6),
-        )
+        buttons = QHBoxLayout()
+        open_app = QPushButton("Open EVE developer applications")
+        open_app.clicked.connect(lambda: webbrowser.open("https://developers.eveonline.com/applications"))
+        copy_button = QPushButton("Copy callback")
+        copy_button.clicked.connect(lambda: self._copy_text(callback_entry.text().strip()))
+        buttons.addWidget(open_app)
+        buttons.addWidget(copy_button)
+        buttons.addStretch()
+        save_button = QPushButton("Save")
+        save_button.clicked.connect(save_setup)
+        cancel_button = QPushButton("Cancel")
+        cancel_button.clicked.connect(popup.close)
+        buttons.addWidget(save_button)
+        buttons.addWidget(cancel_button)
+        layout.addLayout(buttons)
+        popup.open()
+        popup.raise_()
+        popup.activateWindow()
 
     def start_login(self) -> None:
-        client_id = self.client_id_var.get().strip()
-        callback_uri = self.callback_uri_var.get().strip()
+        client_id = self.client_id_edit.text().strip()
+        callback_uri = self.callback_uri_edit.text().strip()
         try:
             parsed_callback = urllib.parse.urlparse(callback_uri)
             if (
@@ -470,34 +479,35 @@ class PositionsTab:
             ):
                 raise ValueError
         except (TypeError, ValueError):
-            messagebox.showerror(
+            QMessageBox.critical(
+                self.root,
                 "Invalid callback URL",
                 "Use a loopback callback such as:\n"
                 "http://127.0.0.1:8765/callback",
             )
             return
-        self.callback_uri_var.set(callback_uri)
+        self.callback_uri_edit.setText(callback_uri)
         if not client_id:
             webbrowser.open("https://developers.eveonline.com/applications")
-            client_id = simpledialog.askstring(
+            client_id, accepted = QInputDialog.getText(
+                self.root,
                 "EVE application setup",
                 "Create a public EVE application and register this callback exactly:\n"
                 f"{callback_uri}\n\n"
                 "Paste the application's Client ID:",
-                parent=self.root,
             )
-            if not client_id or not client_id.strip():
-                self.status_var.set("EVE application setup cancelled.")
+            if not accepted or not client_id or not client_id.strip():
+                self.status_label.setText("EVE application setup cancelled.")
                 return
             client_id = client_id.strip()
-            self.client_id_var.set(client_id)
+            self.client_id_edit.setText(client_id)
             self._save_client_id(client_id)
         elif client_id:
             self._save_client_id(client_id)
         self._auth_cancel_event.clear()
-        self.login_button.configure(state="disabled")
-        self.cancel_login_button.configure(state="normal")
-        self.status_var.set("Waiting for EVE SSO callback…")
+        self.login_button.setEnabled(False)
+        self.cancel_login_button.setEnabled(True)
+        self.status_label.setText("Waiting for EVE SSO callback…")
         self._auth_thread = threading.Thread(
             target=self._login_worker,
             args=(client_id,),
@@ -507,15 +517,13 @@ class PositionsTab:
 
     def cancel_login(self) -> None:
         self._auth_cancel_event.set()
-        self.cancel_login_button.configure(state="disabled")
-        self.login_button.configure(
-            state="normal" if not self._refresh_token else "disabled"
-        )
+        self.cancel_login_button.setEnabled(False)
+        self.login_button.setEnabled(not bool(self._refresh_token))
         if self._auth_thread and self._auth_thread.is_alive():
-            self.status_var.set("Cancelling EVE login…")
+            self.status_label.setText("Cancelling EVE login…")
 
     def _login_worker(self, client_id: str) -> None:
-        redirect_uri = self.callback_uri_var.get().strip()
+        redirect_uri = self.callback_uri_edit.text().strip()
         parsed_callback = urllib.parse.urlparse(redirect_uri)
         callback_port = parsed_callback.port or 8765
         verifier, challenge = pkce_pair()
@@ -640,7 +648,7 @@ class PositionsTab:
         form = urllib.parse.urlencode({
             "grant_type": "refresh_token",
             "refresh_token": self._refresh_token,
-            "client_id": self.client_id_var.get().strip(),
+            "client_id": self.client_id_edit.text().strip(),
         }).encode("ascii")
         request = urllib.request.Request(
             SSO_TOKEN_URL,
@@ -679,22 +687,31 @@ class PositionsTab:
                 "User-Agent": "stationtrader/2.0",
             },
         )
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=15) as response:
             return _decode_json(response.read())
 
     def start_monitoring(self) -> None:
         if not self._refresh_token:
-            messagebox.showerror("Authentication required", "Authenticate a character first.")
+            QMessageBox.critical(self.root, "Authentication required", "Authenticate a character first.")
             return
         if self.monitor_thread and self.monitor_thread.is_alive():
+            self._refresh_now_event.set()
+            self.stop_positions_button.setEnabled(True)
+            self.refresh_button.setEnabled(True)
+            self._log_positions_event("Market position monitoring started")
+            self.status_label.setText("Refresh requested…")
+            self._log_positions_event("Manual refresh requested")
             return
         try:
-            interval = max(10, int(float(self.interval_var.get())))
+            interval = max(10, int(float(self.interval_edit.text())))
         except (TypeError, ValueError):
-            messagebox.showerror("Invalid interval", "Refresh interval must be at least 10 seconds.")
+            QMessageBox.critical(self.root, "Invalid interval", "Refresh interval must be at least 10 seconds.")
             return
         self.stop_event.clear()
-        self.status_var.set("Starting market-position refresh…")
+        self._refresh_now_event.clear()
+        self.status_label.setText("Starting market-position refresh…")
+        self.stop_positions_button.setEnabled(True)
+        self.refresh_button.setEnabled(True)
         self.monitor_thread = threading.Thread(
             target=self._monitor_worker,
             args=(interval,),
@@ -704,7 +721,10 @@ class PositionsTab:
 
     def stop_monitoring(self) -> None:
         self.stop_event.set()
-        self.status_var.set("Stopping after the current ESI request…")
+        self._refresh_now_event.set()
+        self.status_label.setText("Stopping after the current ESI request…")
+        self.stop_positions_button.setEnabled(False)
+        self.refresh_button.setEnabled(True)
 
     def _fetch_public_best_prices(
         self,
@@ -807,6 +827,11 @@ class PositionsTab:
                 )
                 if not isinstance(orders, list):
                     raise RuntimeError("Unexpected character-orders response.")
+                if not self.stop_event.is_set():
+                    self.events.put(("wallet", (cycle, float(wallet))))
+                    self._log_positions_event(
+                        f"Wallet refresh cycle {cycle} returned {float(wallet):.2f} ISK"
+                    )
 
                 type_ids = sorted({
                     int(order["type_id"])
@@ -863,9 +888,14 @@ class PositionsTab:
             ) as error:
                 if not self.stop_event.is_set():
                     self.events.put(("monitor_error", (cycle, str(error))))
+                    self._log_positions_event(
+                        f"Monitor refresh cycle {cycle} failed: {error}"
+                    )
 
-            if self.stop_event.wait(interval):
+            if self.stop_event.is_set():
                 break
+            if self._refresh_now_event.wait(interval):
+                self._refresh_now_event.clear()
         self.events.put(("monitor_stopped", None))
 
     def _process_events(self) -> None:
@@ -873,32 +903,44 @@ class PositionsTab:
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "authenticated":
-                    self.character_var.set(str(payload))
+                    self.character_label.setText(str(payload))
                     if self._character_id:
                         self._load_character_portrait(self._character_id)
-                    self.status_var.set("Authenticated. Starting monitoring…")
-                    self.login_button.configure(state="disabled")
-                    self.cancel_login_button.configure(state="disabled")
-                    self.logout_button.configure(state="normal")
+                    self.status_label.setText("Authenticated. Starting monitoring…")
+                    self.login_button.setEnabled(False)
+                    self.cancel_login_button.setEnabled(False)
+                    self.logout_button.setEnabled(True)
                     self.start_monitoring()
+                elif kind == "wallet":
+                    cycle, wallet = payload
+                    self.wallet_label.setText(f"Wallet: {format_isk(wallet)}")
+                    self.status_label.setText(
+                        f"Wallet updated"
+                    )
+                    if self.market_status_callback:
+                        updated_at = time.strftime("%I:%M %p", time.localtime()).lstrip("0")
+                        self.market_status_callback(
+                            f"{self._character_name or 'Character'} · {format_isk(wallet)}",
+                            f"Wallet updated {updated_at}",
+                        )
                 elif kind == "auth_error":
-                    self.status_var.set(f"Authentication failed: {payload}")
-                    self.login_button.configure(state="normal")
-                    self.cancel_login_button.configure(state="disabled")
+                    self.status_label.setText(f"Authentication failed: {payload}")
+                    self.login_button.setEnabled(True)
+                    self.cancel_login_button.setEnabled(False)
                 elif kind == "positions":
                     cycle, wallet, positions, alerts = payload
-                    self.wallet_var.set(f"Wallet: {format_isk(wallet)}")
-                    self.status_var.set(
-                        f"{len(positions):,} open orders · refresh cycle {cycle}"
+                    self.wallet_label.setText(f"Wallet: {format_isk(wallet)}")
+                    self.status_label.setText(
+                        f"{len(positions):,} open orders"
                     )
                     self._refresh_position_table(positions)
                     if alerts:
-                        self.notification_var.set("Alerts: " + " · ".join(alerts))
+                        self.notification_label.setText("Alerts: " + " · ".join(alerts))
                         if set(alerts) != self._previous_alerts:
                             self.root.bell()
                             self._send_desktop_notifications(alerts)
                     else:
-                        self.notification_var.set("No position alerts.")
+                        self.notification_label.setText("No position alerts.")
                     self._previous_alerts = set(alerts)
                     if self.market_status_callback:
                         updated_at = time.strftime("%I:%M %p", time.localtime()).lstrip("0")
@@ -912,7 +954,7 @@ class PositionsTab:
                         )
                 elif kind == "monitor_error":
                     cycle, error = payload
-                    self.status_var.set(f"Refresh {cycle} failed: {error}")
+                    self.status_label.setText(f"Refresh {cycle} failed: {error}")
                     if self.market_status_callback:
                         self.market_status_callback(
                             f"{self._character_name or 'Character'} · market positions",
@@ -920,52 +962,62 @@ class PositionsTab:
                         )
                 elif kind == "monitor_stopped":
                     self.monitor_thread = None
-                    self.status_var.set("Position monitoring stopped.")
+                    self.status_label.setText("Position monitoring stopped.")
+                    self.stop_positions_button.setEnabled(False)
+                    self.refresh_button.setEnabled(True)
                 elif kind == "portrait_ready":
                     character_id, portrait_path = payload
                     if character_id != self._character_id:
                         continue
                     try:
-                        portrait = tk.PhotoImage(
-                            master=self.root,
-                            file=portrait_path,
-                            format="png",
-                        )
+                        portrait = QPixmap(portrait_path).scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                         self._portrait_image = portrait
-                        self.portrait_label.configure(image=portrait)
-                    except tk.TclError:
+                        self.portrait_label.setPixmap(portrait)
+                    except (OSError, RuntimeError):
                         pass
                 elif kind == "icons_ready":
                     token, type_id, icon_path = payload
                     if token != self._icon_job_token:
                         continue
                     try:
-                        source = tk.PhotoImage(master=self.root, file=icon_path, format="png")
-                        icon = source.subsample(2, 2)
+                        icon = QPixmap(icon_path).scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                         self._icon_images[type_id] = icon
-                    except tk.TclError:
+                    except (OSError, RuntimeError):
                         continue
-                    if str(type_id) in self.table.get_children():
-                        self.table.item(str(type_id), image=icon)
+                    for row in range(self.table.rowCount()):
+                        item_name = self.table.item(row, 1)
+                        if item_name is not None and item_name.data(Qt.UserRole) == type_id:
+                            item_name.setIcon(QIcon(icon))
         except queue.Empty:
             pass
-        self.root.after(100, self._process_events)
+        except (RuntimeError, ValueError, AttributeError, TypeError) as error:
+            message = f"Market Positions UI error: {error}"
+            self.status_label.setText(message)
+            try:
+                log_path = self._token_path.parent / "positions.log"
+                with log_path.open("a", encoding="utf-8") as log:
+                    log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+            except OSError:
+                pass
+        QTimer.singleShot(100, self._process_events)
 
     def _refresh_position_table(self, positions: list[MarketPosition]) -> None:
-        for item in self.table.get_children():
-            self.table.delete(item)
+        self._position_rows = positions
+        self._refresh_position_table_from_cache()
+
+    def _refresh_position_table_from_cache(self) -> None:
+        positions = getattr(self, "_position_rows", [])
+        self.table.setRowCount(0)
         type_ids: list[int] = []
         for position in sorted(
             positions,
             key=lambda item: (item.alert == "", item.is_buy_order, item.name.casefold()),
         ):
-            tags = ("alert",) if position.alert else ("good",)
             order_value = (
                 position.escrow
                 if position.is_buy_order
                 else position.price * position.remaining_volume
             )
-            item_id = str(position.order_id)
             values = (
                 "Buy" if position.is_buy_order else "Sell",
                 position.name,
@@ -979,15 +1031,27 @@ class PositionsTab:
                 position.alert.split(";")[0] if position.alert else "Best price",
                 str(position.location_id),
             )
-            self.table.insert(
-                "",
-                "end",
-                iid=item_id,
-                image="",
-                text="",
-                values=values,
-                tags=tags,
-            )
+            row = self.table.rowCount()
+            self.table.setRowCount(row + 1)
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setTextAlignment(
+                    Qt.AlignLeft | Qt.AlignVCenter
+                    if column in (0, 1, 7)
+                    else Qt.AlignRight | Qt.AlignVCenter
+                )
+                if position.alert:
+                    item.setForeground(Qt.red)
+                else:
+                    item.setForeground(Qt.green)
+                self.table.setItem(row, column, item)
+            icon = self._icon_images.get(position.type_id)
+            item_name = self.table.item(row, 1)
+            if item_name is not None:
+                item_name.setData(Qt.UserRole, position.type_id)
+            if icon is not None:
+                if item_name is not None:
+                    item_name.setIcon(QIcon(icon))
             type_ids.append(position.type_id)
         self._start_icon_loading(type_ids)
 

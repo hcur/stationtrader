@@ -13,7 +13,7 @@ import os
 import queue
 import threading
 import time
-import tkinter as tk
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,10 +23,29 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 import orjson
+from PyQt5.QtCore import QSize, QTimer, Qt, qInstallMessageHandler
+from PyQt5.QtGui import QIcon, QPixmap
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QDialog,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from positions import PositionsTab
 from theme import apply_oxocarbon_theme
@@ -613,14 +632,14 @@ def _int_header(value: str | None) -> int | None:
 
 
 class JitaTraderApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: QMainWindow) -> None:
         self.root = root
-        self.root.title("Jita 4-4 Market Opportunity Scanner")
-        self.root.geometry("1120x720")
-        icon_path = Path(__file__).resolve().with_name("exotic_dancers_female.png")
+        self.root.setWindowTitle("Jita 4-4 Market Opportunity Scanner")
+        self.root.resize(1120, 720)
+        icon_path = Path(__file__).resolve().with_name("icon.png")
         if icon_path.is_file():
-            self._app_icon = tk.PhotoImage(master=self.root, file=str(icon_path))
-            self.root.iconphoto(True, self._app_icon)
+            self._app_icon = QIcon(str(icon_path))
+            self.root.setWindowIcon(self._app_icon)
         self._apply_dark_mode()
         self.client = ESIClient()
         self._icon_cache_dir = (
@@ -628,7 +647,7 @@ class JitaTraderApp:
             / "oneshot_evetrader"
             / "icons"
         )
-        self._icon_images: dict[str, tk.PhotoImage] = {}
+        self._icon_images: dict[str, QPixmap] = {}
         self._icon_job_token = 0
         self._previous_buy_quotes: dict[int, tuple[float | None, float]] = {}
         self._outbid_events: dict[int, deque[float]] = {}
@@ -639,54 +658,36 @@ class JitaTraderApp:
         self._candidate_rows: list[tuple[str, ...]] = []
         self._candidate_categories: dict[str, str] = {}
         self._candidate_type_ids: list[int] = []
-        self.category_checks: dict[str, tk.BooleanVar] = {}
+        self.category_checks: dict[str, QCheckBox] = {}
         self.category_enabled: set[str] = set()
         self._categories_initialized = False
-        self._category_popup: tk.Toplevel | None = None
+        self._category_popup: QDialog | None = None
         self._category_job_token = 0
         self._include_adjacent = True
         self._restart_after_stop = False
-        self._settings_popup: tk.Toplevel | None = None
+        self._settings_popup: QDialog | None = None
         self._build_ui()
-        self.root.after(100, self._process_events)
+        QTimer.singleShot(100, self._process_events)
         # The app begins discovering opportunities automatically.
-        self.root.after(500, self.start_scan)
+        QTimer.singleShot(500, self.start_scan)
 
     def _apply_dark_mode(self) -> None:
-        self._palette = apply_oxocarbon_theme(self.root)
+        self._palette = apply_oxocarbon_theme(QApplication.instance())
 
     def _build_ui(self) -> None:
-        self.market_update_var = tk.StringVar(
-            value="Market data · Waiting for the first sweep"
-        )
-        self.market_diagnostics_var = tk.StringVar(
-            value="Sweep diagnostics · Not available yet"
-        )
-        status_bar = ttk.Frame(self.root, padding=(10, 7))
-        status_bar.pack(side="bottom", fill="x")
-        ttk.Separator(status_bar, orient="horizontal").pack(fill="x", pady=(0, 5))
-        ttk.Label(
-            status_bar,
-            textvariable=self.market_update_var,
-            font=("TkDefaultFont", 9, "bold"),
-        ).pack(side="left")
-        ttk.Label(
-            status_bar,
-            textvariable=self.market_diagnostics_var,
-            foreground=self._palette["muted"],
-        ).pack(side="right")
+        self.market_update_label = QLabel("Market data · Waiting for the first sweep")
+        self.market_diagnostics_label = QLabel("Sweep diagnostics · Not available yet")
+        central = QWidget()
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(8, 8, 8, 8)
 
-        notebook = ttk.Notebook(self.root)
-        notebook.pack(fill="both", expand=True)
-
-        market_tab = ttk.Frame(notebook)
-        positions_tab = ttk.Frame(notebook)
-        notebook.add(positions_tab, text="Market Positions")
-        notebook.add(market_tab, text="Station Trading")
-        notebook.select(positions_tab)
-
-        outer = ttk.Frame(market_tab, padding=10)
-        outer.pack(fill="both", expand=True)
+        notebook = QTabWidget()
+        market_tab = QWidget()
+        positions_tab = QWidget()
+        notebook.addTab(positions_tab, "Market Positions")
+        notebook.addTab(market_tab, "Station Trading")
+        notebook.setCurrentWidget(positions_tab)
+        main_layout.addWidget(notebook)
 
         PositionsTab(
             positions_tab,
@@ -695,60 +696,52 @@ class JitaTraderApp:
             market_status_callback=self._update_market_status,
         )
 
-        ttk.Label(
-            outer,
-            text="Automatic Jita 4-4 Opportunity Scanner",
-            font=("TkDefaultFont", 14, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            outer,
-            text=(
-                "Fetches The Forge's paginated regional order feed in bulk, then filters orders to Jita 4-4 "
-                "and optionally to stations in adjacent systems."
-            ),
-            wraplength=1080,
-        ).pack(anchor="w", pady=(3, 10))
-
-        self.target_var = tk.StringVar(value="5.0")
-        self.broker_var = tk.StringVar(value="1.0")
-        self.tax_var = tk.StringVar(value="4.5")
-        self.min_profit_var = tk.StringVar(value="1000")
-        self.min_volume_var = tk.StringVar(value="5")
-        self.interval_var = tk.StringVar(value="60")
-        self.adjacent_var = tk.BooleanVar(value=True)
-
-        controls = ttk.Frame(outer)
-        controls.pack(fill="x", pady=8)
-        self.settings_button = ttk.Button(
-            controls,
-            text="Scanning settings",
-            command=self._open_settings_popup,
+        outer = QVBoxLayout(market_tab)
+        outer.setContentsMargins(16, 14, 16, 14)
+        title = QLabel("Automatic Jita 4-4 Opportunity Scanner")
+        title.setStyleSheet("font-size: 16px; font-weight: 400;")
+        outer.addWidget(title)
+        subtitle = QLabel(
+            "Fetches The Forge's paginated regional order feed in bulk, then filters orders to Jita 4-4 "
+            "and optionally to stations in adjacent systems."
         )
-        self.settings_button.pack(side="left")
-        self.start_button = ttk.Button(controls, text="Start / apply criteria", command=self.start_scan)
-        self.start_button.pack(side="left", padx=(6, 0))
-        self.stop_button = ttk.Button(controls, text="Stop scanning", command=self.stop_scan, state="disabled")
-        self.stop_button.pack(side="left", padx=(6, 0))
-        self.category_button = ttk.Button(
-            controls,
-            text="Item categories",
-            command=self._open_category_popup,
-        )
-        self.category_button.configure(state="disabled")
-        self.category_button.pack(side="left", padx=(6, 0))
-        self.progress_var = tk.StringVar(value="Starting automatically…")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet(f"color: {self._palette['muted']};")
+        outer.addWidget(subtitle)
+
+        self.target_edit = QLineEdit("5.0")
+        self.broker_edit = QLineEdit("1.0")
+        self.tax_edit = QLineEdit("4.5")
+        self.min_profit_edit = QLineEdit("1000")
+        self.min_volume_edit = QLineEdit("5")
+        self.interval_edit = QLineEdit("60")
+        self.adjacent_check = QCheckBox("Include Jita + 1-jump systems")
+        self.adjacent_check.setChecked(True)
+
+        controls = QHBoxLayout()
+        self.settings_button = QPushButton("Scanning settings")
+        self.settings_button.clicked.connect(self._open_settings_popup)
+        self.start_button = QPushButton("Start / apply criteria")
+        self.start_button.clicked.connect(self.start_scan)
+        self.stop_button = QPushButton("Stop scanning")
+        self.stop_button.clicked.connect(self.stop_scan)
+        self.stop_button.setEnabled(False)
+        self.category_button = QPushButton("Item categories")
+        self.category_button.clicked.connect(self._open_category_popup)
+        self.category_button.setEnabled(False)
+        controls.addWidget(self.settings_button)
+        controls.addWidget(self.start_button)
+        controls.addWidget(self.stop_button)
+        controls.addWidget(self.category_button)
+        controls.addStretch()
+        outer.addLayout(controls)
+        self.progress_label = QLabel("Starting automatically…")
 
         columns = (
             "item", "buy", "buy_orders", "buy_vol",
             "sell", "sell_orders", "sell_vol",
             "roi", "profit", "competition",
         )
-        self.table = ttk.Treeview(outer, columns=columns, show="tree headings", selectmode="browse")
-        self.table.heading("#0", text="")
-        self.table.column("#0", width=40, minwidth=40, stretch=False, anchor="center")
-        self._sort_column = None
-        self._sort_reverse = False
-        self._candidate_rows: list[tuple[str, ...]] = []
         headings = {
             "item": ("Item", 245),
             "buy": ("Best buy", 125),
@@ -761,32 +754,50 @@ class JitaTraderApp:
             "profit": ("ISK / unit", 130),
             "competition": ("Competition", 100),
         }
-        for key, (label, width) in headings.items():
-            self.table.heading(key, text=label, command=lambda column=key: self._sort_table(column))
-            self.table.column(key, width=width, anchor="w" if key == "item" else "e")
-        self.table.pack(fill="both", expand=True)
-        self.table.tag_configure("good", foreground=self._palette["green"])
-        self.table.tag_configure("watch", foreground=self._palette["amber"])
-        self.table.tag_configure("active", foreground=self._palette["orange"])
-        self.table.tag_configure("high", foreground=self._palette["red"])
+        self.table = QTableWidget(market_tab)
+        self.table.setColumnCount(len(columns))
+        self.table.setHorizontalHeaderLabels([headings.get(column, (column,))[0] for column in columns])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setIconSize(QSize(32, 32))
+        self.table.verticalHeader().setVisible(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        for index, key in enumerate(columns):
+            self.table.setColumnWidth(index, headings[key][1])
+        self.table.horizontalHeader().sectionClicked.connect(
+            lambda index: self._sort_table(columns[index])
+        )
+        self._sort_column = None
+        self._sort_reverse = False
+        self._candidate_rows: list[tuple[str, ...]] = []
+        outer.addWidget(self.table)
 
-        ttk.Label(
-            outer,
-            text=(
-                "Competition: Low · Watch (1/30m) · Active (2/30m) · "
-                "High (3+/30m), where each event is a higher best-buy price."
-            ),
-            wraplength=1080,
-        ).pack(anchor="w", pady=(8, 0))
+        competition = QLabel(
+            "Competition: Low · Watch (1/30m) · Active (2/30m) · "
+            "High (3+/30m), where each event is a higher best-buy price."
+        )
+        competition.setStyleSheet(f"color: {self._palette['muted']};")
+        outer.addWidget(competition)
+
+        status_bar = QHBoxLayout()
+        self.market_update_label.setStyleSheet("font-weight: 400;")
+        self.market_diagnostics_label.setStyleSheet(f"color: {self._palette['muted']};")
+        status_bar.addWidget(self.market_update_label)
+        status_bar.addStretch()
+        status_bar.addWidget(self.market_diagnostics_label)
+        main_layout.addLayout(status_bar)
+        self.root.setCentralWidget(central)
 
     def _update_market_status(
         self,
         update_text: str,
         diagnostics: str | None = None,
     ) -> None:
-        self.market_update_var.set(update_text)
+        self.market_update_label.setText(update_text)
         if diagnostics is not None:
-            self.market_diagnostics_var.set(diagnostics)
+            self.market_diagnostics_label.setText(diagnostics)
 
     def _competition_status(
         self,
@@ -838,7 +849,11 @@ class JitaTraderApp:
             self._sort_column = column
             self._sort_reverse = False
 
-        column_index = self.table["columns"].index(column)
+        column_index = (
+            "item", "buy", "buy_orders", "buy_vol",
+            "sell", "sell_orders", "sell_vol",
+            "roi", "profit", "competition",
+        ).index(column)
 
         def sort_key(row: tuple[str, ...]) -> tuple[bool, float | str]:
             value = row[column_index]
@@ -857,43 +872,47 @@ class JitaTraderApp:
         self._refresh_candidate_table()
 
     def _refresh_candidate_table(self) -> None:
-        for row_id in self.table.get_children():
-            self.table.delete(row_id)
+        self.table.setRowCount(0)
         for values in self._candidate_rows:
             type_id = values[-1]
             category = self._candidate_categories.get(type_id)
             if category:
                 category_var = self.category_checks.get(category)
-                if category_var and not category_var.get():
+                if category_var and not category_var.isChecked():
                     continue
             competition = self._candidate_competition.get(type_id)
             if competition is not None and competition.startswith("High"):
-                tag = "high"
+                color = Qt.red
             elif competition is not None and competition.startswith("Active"):
-                tag = "active"
+                color = Qt.yellow
             elif competition is not None and competition.startswith("Watch"):
-                tag = "watch"
+                color = Qt.yellow
             else:
-                tag = "good"
-            options: dict[str, Any] = {
-                "values": values[:-1],
-                "tags": (tag,),
-            }
+                color = Qt.green
+            row = self.table.rowCount()
+            self.table.setRowCount(row + 1)
+            for column, value in enumerate(values[:-1]):
+                item = QTableWidgetItem(str(value))
+                item.setTextAlignment(
+                    Qt.AlignLeft | Qt.AlignVCenter
+                    if column == 0
+                    else Qt.AlignRight | Qt.AlignVCenter
+                )
+                item.setForeground(color)
+                self.table.setItem(row, column, item)
             image = self._icon_images.get(type_id)
+            first = self.table.item(row, 0)
+            if first is not None:
+                first.setData(Qt.UserRole, type_id)
             if image is not None:
-                options["image"] = image
-            self.table.insert(
-                "",
-                "end",
-                iid=type_id,
-                **options,
-            )
+                if first is not None:
+                    first.setIcon(QIcon(image))
 
     def _category_changed(self) -> None:
         self.category_enabled = {
             category
             for category, var in self.category_checks.items()
-            if var.get()
+            if var.isChecked()
         }
         self._refresh_candidate_table()
 
@@ -920,147 +939,85 @@ class JitaTraderApp:
                 if category.strip().casefold() not in DEFAULT_DISABLED_CATEGORIES
             }
         self.category_checks = {
-            category: tk.BooleanVar(
-                value=category in self.category_enabled,
-                master=self.root,
-            )
+            category: QCheckBox(category)
             for category in sorted(resolved_categories)
         }
+        for category, checkbox in self.category_checks.items():
+            checkbox.setChecked(category in self.category_enabled)
 
     def _open_settings_popup(self) -> None:
-        if self._settings_popup is not None and self._settings_popup.winfo_exists():
-            self._settings_popup.lift()
-            self._settings_popup.focus()
+        if self._settings_popup is not None and self._settings_popup.isVisible():
+            self._settings_popup.raise_()
+            self._settings_popup.activateWindow()
             return
 
-        popup = tk.Toplevel(self.root)
-        popup.title("Scanning settings")
-        popup.geometry("520x390")
-        popup.minsize(520, 390)
-        popup.configure(bg=self._palette["base"])
-        popup.transient(self.root)
-
-        header = ttk.Frame(popup, padding=(24, 18, 24, 12))
-        header.pack(fill="x")
-        ttk.Label(
-            header,
-            text="Scanning settings",
-            font=("TkDefaultFont", 14, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            header,
-            text="Tune opportunity criteria and scan timing.",
-            foreground=self._palette["muted"],
-        ).pack(anchor="w", pady=(3, 0))
-
-        ttk.Separator(popup, orient="horizontal").pack(fill="x", padx=24)
-
-        body = ttk.Frame(popup, padding=(24, 16, 24, 12))
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
-
+        popup = QDialog(self.root)
+        popup.setWindowTitle("Scanning settings")
+        popup.resize(520, 390)
+        popup_layout = QVBoxLayout(popup)
+        header = QLabel("Scanning settings")
+        header.setStyleSheet("font-size: 16px; font-weight: 400;")
+        popup_layout.addWidget(header)
+        popup_hint = QLabel("Tune opportunity criteria and scan timing.")
+        popup_hint.setStyleSheet(f"color: {self._palette['muted']};")
+        popup_layout.addWidget(popup_hint)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
         fields = (
-            ("Minimum net ROI %", self.target_var),
-            ("Broker fee % per order", self.broker_var),
-            ("Sales tax %", self.tax_var),
-            ("Minimum ISK / unit", self.min_profit_var),
-            ("Minimum volume at best order", self.min_volume_var),
-            ("Pause between sweeps (sec)", self.interval_var),
+            ("Minimum net ROI %", self.target_edit),
+            ("Broker fee % per order", self.broker_edit),
+            ("Sales tax %", self.tax_edit),
+            ("Minimum ISK / unit", self.min_profit_edit),
+            ("Minimum volume at best order", self.min_volume_edit),
+            ("Pause between sweeps (sec)", self.interval_edit),
         )
-        for row, (label, variable) in enumerate(fields):
-            ttk.Label(body, text=label).grid(
-                row=row,
-                column=0,
-                sticky="w",
-                padx=(0, 18),
-                pady=(0, 10),
-            )
-            ttk.Entry(body, textvariable=variable, width=14).grid(
-                row=row,
-                column=1,
-                sticky="e",
-                pady=(0, 10),
-            )
-
-        ttk.Checkbutton(
-            body,
-            text="Include Jita + 1-jump systems",
-            variable=self.adjacent_var,
-        ).grid(row=len(fields), column=0, columnspan=2, sticky="w", pady=(2, 0))
-
-        footer = ttk.Frame(popup, padding=(24, 10, 24, 18))
-        footer.pack(fill="x")
-
-        def close_popup() -> None:
-            if popup.winfo_exists():
-                popup.destroy()
-            if self._settings_popup is popup:
-                self._settings_popup = None
-
-        def apply_and_start() -> None:
-            close_popup()
-            self.start_scan()
-
-        ttk.Button(footer, text="Cancel", command=close_popup).pack(side="right")
-        ttk.Button(
-            footer,
-            text="Apply & start",
-            command=apply_and_start,
-        ).pack(side="right", padx=(0, 8))
-
-        popup.protocol("WM_DELETE_WINDOW", close_popup)
+        for label_text, variable in fields:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label_text))
+            row.addStretch()
+            variable.setMaximumWidth(180)
+            row.addWidget(variable)
+            body_layout.addLayout(row)
+        body_layout.addWidget(self.adjacent_check)
+        popup_layout.addWidget(body)
+        footer = QHBoxLayout()
+        footer.addStretch()
+        cancel = QPushButton("Cancel")
+        apply = QPushButton("Apply & start")
+        cancel.clicked.connect(popup.close)
+        apply.clicked.connect(lambda: (popup.close(), self.start_scan()))
+        footer.addWidget(cancel)
+        footer.addWidget(apply)
+        popup_layout.addLayout(footer)
         self._settings_popup = popup
-        popup.transient(self.root)
-        popup.grab_set()
-        popup.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - popup.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - popup.winfo_height()) // 2
-        popup.geometry(f"+{x}+{y}")
+        popup.open()
 
     def _open_category_popup(self) -> None:
-        if self._category_popup is not None and self._category_popup.winfo_exists():
-            self._category_popup.lift()
-            self._category_popup.focus()
+        if self._category_popup is not None and self._category_popup.isVisible():
+            self._category_popup.raise_()
+            self._category_popup.activateWindow()
             return
 
-        popup = tk.Toplevel(self.root)
-        popup.title("Item categories")
-        popup.geometry("460x520")
-        popup.configure(bg=self._palette["base"])
-        popup.transient(self.root)
-
-        header = ttk.Label(
-            popup,
-            text="Show item categories",
-            font=("TkDefaultFont", 12, "bold"),
-        )
-        header.pack(anchor="w", padx=12, pady=(10, 4))
-
-        status_var = tk.StringVar(value="Resolving candidate categories…")
-        status = ttk.Label(popup, textvariable=status_var, wraplength=420)
-        status.pack(anchor="w", padx=12, pady=(0, 8))
-
-        container = ttk.Frame(popup)
-        container.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        canvas = tk.Canvas(
-            container,
-            background=self._palette["surface"],
-            highlightthickness=0,
-        )
-        scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-        category_frame = ttk.Frame(canvas)
-        category_frame.bind(
-            "<Configure>",
-            lambda event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.create_window((0, 0), window=category_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        popup.status_var = status_var
+        popup = QDialog(self.root)
+        popup.setWindowTitle("Item categories")
+        popup.resize(460, 520)
+        layout = QVBoxLayout(popup)
+        header = QLabel("Show item categories")
+        header.setStyleSheet("font-size: 15px; font-weight: 400;")
+        layout.addWidget(header)
+        status = QLabel("Resolving candidate categories…")
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        category_frame = QWidget()
+        category_layout = QVBoxLayout(category_frame)
+        category_layout.setAlignment(Qt.AlignTop)
+        scroll.setWidget(category_frame)
+        layout.addWidget(scroll)
+        popup.status_label = status
         popup.category_frame = category_frame
-        popup.canvas = canvas
+        popup.category_layout = category_layout
         self._category_popup = popup
 
         self._category_job_token += 1
@@ -1136,56 +1093,53 @@ class JitaTraderApp:
 
     def _populate_category_popup(self) -> None:
         popup = self._category_popup
-        if popup is None or not popup.winfo_exists():
+        if popup is None or not popup.isVisible():
             return
-        frame = popup.category_frame
-        for child in frame.winfo_children():
-            child.destroy()
-
+        layout = popup.category_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
         for category in sorted(self.category_checks):
             var = self.category_checks[category]
-            ttk.Checkbutton(
-                frame,
-                text=category,
-                variable=var,
-                command=self._category_changed,
-            ).pack(anchor="w", padx=8, pady=3)
-        popup.status_var.set(
+            var.toggled.connect(lambda _checked, _category=category: self._category_changed())
+            layout.addWidget(var)
+        popup.status_label.setText(
             f"{len(self.category_enabled)} categories · "
             f"{len(self._candidate_type_ids)} matching item types"
         )
 
     def _read_settings(self) -> tuple[dict[str, float], int]:
         settings = {
-            "target_pct": float(self.target_var.get()),
-            "broker_pct": float(self.broker_var.get()),
-            "sales_tax_pct": float(self.tax_var.get()),
-            "min_profit": float(self.min_profit_var.get()),
-            "min_volume": float(self.min_volume_var.get()),
+            "target_pct": float(self.target_edit.text()),
+            "broker_pct": float(self.broker_edit.text()),
+            "sales_tax_pct": float(self.tax_edit.text()),
+            "min_profit": float(self.min_profit_edit.text()),
+            "min_volume": float(self.min_volume_edit.text()),
         }
         if any(value < 0 for value in settings.values()):
             raise ValueError("Criteria and fee values must be non-negative.")
-        pause = max(10, int(float(self.interval_var.get())))
+        pause = max(10, int(float(self.interval_edit.text())))
         return settings, pause
 
     def start_scan(self) -> None:
         if self.scan_thread and self.scan_thread.is_alive():
             # Applying criteria restarts the sweep so the worker uses the new values.
             self.stop_event.set()
-            self.progress_var.set("Stopping current request; new criteria will apply when it finishes…")
+            self.progress_label.setText("Stopping current request; new criteria will apply when it finishes…")
             self._restart_after_stop = True
             return
         try:
             settings, pause = self._read_settings()
         except ValueError as error:
-            messagebox.showerror("Invalid criteria", str(error))
+            QMessageBox.critical(self.root, "Invalid criteria", str(error))
             return
         self.stop_event.clear()
         self._restart_after_stop = False
-        self._include_adjacent = bool(self.adjacent_var.get())
-        self.start_button.configure(state="disabled")
-        self.stop_button.configure(state="normal")
-        self.progress_var.set("Fetching paginated The Forge orders…")
+        self._include_adjacent = self.adjacent_check.isChecked()
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.progress_label.setText("Fetching paginated The Forge orders…")
         self.scan_thread = threading.Thread(
             target=self._scan_worker,
             args=(settings, pause),
@@ -1196,8 +1150,8 @@ class JitaTraderApp:
     def stop_scan(self) -> None:
         self.stop_event.set()
         self._restart_after_stop = False
-        self.progress_var.set("Stopping after the current ESI request…")
-        self.stop_button.configure(state="disabled")
+        self.progress_label.setText("Stopping after the current ESI request…")
+        self.stop_button.setEnabled(False)
 
     def _scan_worker(
         self,
@@ -1288,7 +1242,7 @@ class JitaTraderApp:
                 if kind == "market_progress":
                     cycle, page, total, metrics = payload
                     network_mib = metrics["network_bytes"] / (1024 * 1024)
-                    self.progress_var.set(
+                    self.progress_label.setText(
                         f"Sweep {cycle} · page {page:,}/{total:,}"
                     )
                     self._update_market_status(
@@ -1301,7 +1255,7 @@ class JitaTraderApp:
                     )
                 elif kind == "evaluation_progress":
                     cycle, count = payload
-                    self.progress_var.set(f"Sweep {cycle} · Evaluating {count:,} item types")
+                    self.progress_label.setText(f"Sweep {cycle} · Evaluating {count:,} item types")
                     self._update_market_status(
                         f"Updating Jita market data · Sweep {cycle} · evaluating {count:,} types",
                         "Sweep diagnostics · Processing market results",
@@ -1317,9 +1271,9 @@ class JitaTraderApp:
                             f"Last updated: {time.strftime('%H:%M:%S', time.localtime(observed_at))}",
                         )
                     if self._candidate_type_ids:
-                        self.category_button.configure(state="normal")
+                        self.category_button.setEnabled(True)
                     else:
-                        self.category_button.configure(state="disabled")
+                        self.category_button.setEnabled(False)
                     for type_id, snapshot, opportunity in candidates:
                         competition = self._competition_status(type_id, snapshot)
                         self._candidate_competition[str(type_id)] = competition
@@ -1351,17 +1305,14 @@ class JitaTraderApp:
                     if type_id in self._icon_images:
                         continue
                     try:
-                        source = tk.PhotoImage(
-                            master=self.root,
-                            file=icon_path,
-                            format="png",
-                        )
-                        icon = source.subsample(2, 2)
+                        icon = QPixmap(icon_path).scaled(32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation)
                         self._icon_images[type_id] = icon
-                    except tk.TclError:
+                    except (OSError, RuntimeError):
                         continue
-                    if str(type_id) in self.table.get_children():
-                        self.table.item(str(type_id), image=icon)
+                    for row in range(self.table.rowCount()):
+                        first = self.table.item(row, 0)
+                        if first is not None and first.data(Qt.UserRole) == type_id:
+                            first.setIcon(QIcon(icon))
                 elif kind == "categories_ready":
                     token, categories = payload
                     if token != self._category_job_token:
@@ -1374,8 +1325,8 @@ class JitaTraderApp:
                     if token != self._category_job_token:
                         continue
                     popup = self._category_popup
-                    if popup is not None and popup.winfo_exists():
-                        popup.status_var.set(f"Category lookup failed: {error}")
+                    if popup is not None and popup.isVisible():
+                        popup.status_label.setText(f"Category lookup failed: {error}")
                 elif kind == "cycle_done":
                     cycle, elapsed, errors, metrics, error_samples, type_count, candidate_count = payload
                     detail = f" · {errors} errors" if errors else ""
@@ -1386,31 +1337,51 @@ class JitaTraderApp:
                         f"{int(metrics['http_requests']):,} requests"
                         f"{detail}"
                     )
-                    self.market_update_var.set(
+                    self.market_update_label.setText(
                         f"Last updated: {time.strftime('%H:%M:%S', time.localtime())}"
                     )
-                    self.market_diagnostics_var.set(diagnostics)
-                    self.progress_var.set(
+                    self.market_diagnostics_label.setText(diagnostics)
+                    self.progress_label.setText(
                         f"{candidate_count:,} opportunities · Sweep {cycle} complete"
                     )
                 elif kind == "stopped":
                     self.scan_thread = None
-                    self.stop_button.configure(state="disabled")
-                    self.start_button.configure(state="normal")
+                    self.stop_button.setEnabled(False)
+                    self.start_button.setEnabled(True)
                     if self._restart_after_stop:
                         self._restart_after_stop = False
                         self.start_scan()
                     else:
-                        self.progress_var.set("Scanning stopped. Start scanning to resume.")
+                        self.progress_label.setText("Scanning stopped. Start scanning to resume.")
         except queue.Empty:
             pass
-        self.root.after(100, self._process_events)
+        QTimer.singleShot(100, self._process_events)
 
 
 def main() -> None:
-    root = tk.Tk()
+    if not os.environ.get("QT_QPA_PLATFORM"):
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+    def qt_message_handler(mode, context, message):
+        ignored = (
+            "Could not find the Qt platform plugin \"wayland\"",
+            "QSettings::value: Empty key passed",
+        )
+        if any(text in message for text in ignored):
+            return
+        sys.stderr.write(message + "\n")
+
+    qInstallMessageHandler(qt_message_handler)
+    app = QApplication([])
+    app.setOrganizationName("hcur")
+    app.setOrganizationDomain("local")
+    app.setApplicationName("stationtrader")
+    app.setApplicationDisplayName("Station Trader")
+    apply_oxocarbon_theme(app)
+    root = QMainWindow()
     JitaTraderApp(root)
-    root.mainloop()
+    root.show()
+    app.exec_()
 
 
 if __name__ == "__main__":
